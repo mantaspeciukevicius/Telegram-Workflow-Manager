@@ -165,7 +165,7 @@ def account_service(account):
                 if not login.get('SESSION_STRING') and not login.get('BOT_TOKEN'):
                     publish(account, state='not_logged_in', message='Log in on Telegram accounts', connection_ids=[])
                     time.sleep(2); continue
-                env = dict(os.environ, TGCF_JOB=json.dumps(spec))
+                env = dict(os.environ, TGCF_JOB=json.dumps(spec), TGCF_ACCOUNT=account, TGCF_STATE_ROOT=str(ROOT))
                 args = [sys.executable, str(ROOT / 'worker_service.py'), '--live', account] if mode == 'live' else [sys.executable, str(ROOT / 'tgcf_single_runner.py'), account]
                 publish(account, mode='live' if mode == 'live' else 'past', connection_ids=[])
                 process = subprocess.Popen(args, cwd=ROOT, env=env, start_new_session=True)

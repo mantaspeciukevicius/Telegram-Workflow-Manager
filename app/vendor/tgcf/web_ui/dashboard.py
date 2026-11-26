@@ -44,7 +44,8 @@ def queue_job(root, accounts_to_run, mode, scope, reset=False):
         atomic_json(root / '.tgcf_paused_users.json', paused)
 
 
-def connection_rows(master, accounts, runtime, history, activity, users, paused, pending):
+def connection_rows(master, accounts, runtime, history, activity, users, paused, pending, route_status=None):
+    route_status = route_status or {}
     rows = []
     for index, forward in enumerate(master.get('forwards', [])):
         key = forward['connection_id']
@@ -53,18 +54,22 @@ def connection_rows(master, accounts, runtime, history, activity, users, paused,
         current = worker.get('connection_id') == key or key in worker.get('connection_ids', [])
         report = history.get(key, {})
         event = activity.get(key, {})
+        route = route_status.get(key, {})
         if not forward.get('use_this', True) and not current: state = 'Disabled'
         elif owner == 'unassigned': state = 'Unassigned'
         elif users.get(owner): state = 'User paused'
         elif paused.get(key): state = 'Paused'
         elif worker.get('state') == 'not_logged_in': state = 'Login required'
         elif worker.get('state') == 'verification_error': state = 'Session verification unavailable'
+        elif route.get('state') == 'blocked': state = 'Blocked · ' + route.get('reason', '').replace('_', ' ')
         elif current and time.time() - worker.get('updated_at', 0) < 30:
             state = worker.get('state', 'running')
             if event.get('flood_until', 0) > time.time():
                 state = 'FloodWait: ' + str(int(event['flood_until'] - time.time())) + 's'
             elif event.get('state') == 'error': state = 'Error'
-        else: state = report.get('state', 'Waiting')
+        elif route.get('state') == 'caught_up': state = 'Caught up · last checked'
+        elif route.get('state') == 'error': state = 'Failed · retry scheduled'
+        else: state = 'Waiting for turn'
         when = event.get('last_event')
         rows.append({'Connection': forward.get('con_name') or 'Connection ' + str(index + 1),
                      'User': account_label(accounts, owner), 'Enabled': forward.get('use_this', True),
@@ -73,7 +78,11 @@ def connection_rows(master, accounts, runtime, history, activity, users, paused,
                      'Worker offset': str(worker.get('offsets', {}).get(key, '—')) if current else '—',
                      'Pending offset': str(pending.get(key, '—')), 'Last copied message': str(event.get('last_message_id', '—')),
                      'Last activity': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(when)) if when else '—',
-                     'Details': event.get('detail') or report.get('message', '')})
+                     'Last successful transfer': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(route['last_success_at'])) if route.get('last_success_at') else '—',
+                     'Last source-link fallback': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(route['last_reference_at'])) if route.get('last_reference_at') else '—',
+                     'Blocked message': str(route.get('blocked_message') or '—'),
+                     'Last restriction': route.get('last_skip_reason', ''),
+                     'Details': route.get('detail') or event.get('detail') or report.get('message', '')})
     return rows
 
 
@@ -93,6 +102,7 @@ def dashboard():
             history = read_json(ROOT / '.tgcf_connection_status.json', {})
             pending = read_json(ROOT / '.tgcf_offset_requests.json', {})
             requests = read_json(ROOT / '.tgcf_worker_requests.json', {})
+            route_status = read_json(ROOT / '.tgcf_route_health.json', {})
         activity = {}
         for account in account_ids(accounts):
             activity.update(read_json(ROOT / '.tgcf_multi' / account / '.tgcf_activity.json', {}))
@@ -143,8 +153,29 @@ def dashboard():
         tail = log_tail(ROOT / ('logs_' + account + '.txt'), 10)
         if tail: st.caption('Last log: ' + tail[-1])
     st.subheader('Connection overview')
-    rows = connection_rows(master, accounts, runtime, history, activity, users, paused, pending)
+    rows = connection_rows(master, accounts, runtime, history, activity, users, paused, pending, route_status)
     if rows: st.dataframe(rows, use_container_width=True)
+    with st.expander('Blocked routes · recovery and skip preferences'):
+        st.caption('Sources you have left are suspended without deleting their routes or progress. Rejoin before retrying. Restricted content is never bypassed.')
+        policies = read_json(ROOT / '.tgcf_route_policies.json', {})
+        for forward in master.get('forwards', []):
+            key = forward['connection_id']
+            item = route_status.get(key, {})
+            if item.get('state') != 'blocked':
+                continue
+            st.write('**' + (forward.get('con_name') or key) + '** · ' + item.get('reason', '').replace('_', ' '))
+            st.caption(item.get('detail', ''))
+            if item.get('blocked_message'):
+                st.caption('Blocked source message: ' + str(item['blocked_message']))
+            if item.get('reason') != 'source_unavailable':
+                allow = st.checkbox('Allow unavailable messages to be replaced by source links (content will not be backed up)', value=bool(policies.get(key, {}).get('skip_unavailable')), key='skip_policy_' + key)
+                if st.button('Save skip preference', key='save_skip_' + key):
+                    update_json(ROOT / '.tgcf_route_policies.json', lambda data: data.update({key: {'skip_unavailable': allow}}), {})
+                    st.success('Saved. Click Retry route to apply.')
+            if st.button('Retry route from saved progress', key='retry_blocked_' + key):
+                update_json(ROOT / '.tgcf_route_health.json', lambda data: data.setdefault(key, {}).update(state='waiting', detail='Retry requested'), {})
+                st.success('Queued for the next scheduled turn. Existing account and route pauses remain in effect.')
+                st.experimental_rerun()
     for forward in master.get('forwards', []):
         key = forward['connection_id']
         name = forward.get('con_name') or key

@@ -41,8 +41,8 @@ class QRLoginJob:
 
     def password(self, value):
         if self.loop and self.passwords and not self.loop.is_closed():
-            asyncio.run_coroutine_threadsafe(self.passwords.put(value), self.loop)
             self.update(status='checking_password')
+            asyncio.run_coroutine_threadsafe(self.passwords.put(value), self.loop)
 
     def _thread(self):
         asyncio.run(self._run())

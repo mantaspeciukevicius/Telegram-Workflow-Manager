@@ -119,3 +119,17 @@ class SaveTests(unittest.TestCase):
             atomic_json(root/'tgcf.config.json', master)
             with self.assertRaises(EditConflict):
                 save_qr_session(root, 'user1', job)
+
+
+class PasswordRaceTests(unittest.TestCase):
+    def test_ready_status_cannot_be_overwritten_after_password_delivery(self):
+        from unittest.mock import patch
+        job, _, _ = fixture()
+        job.loop = Mock()
+        job.loop.is_closed.return_value = False
+        job.passwords = Mock()
+        def immediate(coroutine, loop):
+            job.update(status='ready')
+        with patch('tgcf.qr_login.asyncio.run_coroutine_threadsafe', immediate):
+            job.password('synthetic')
+        self.assertEqual(job.snapshot()['status'], 'ready')

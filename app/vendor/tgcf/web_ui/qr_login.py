@@ -1,5 +1,6 @@
 """Streamlit controls; background jobs never call Streamlit APIs."""
 import io
+import time
 import streamlit as st
 import qrcode
 from tgcf.qr_login import QRLoginJob, save_qr_session
@@ -35,7 +36,7 @@ def render_qr_login(root, account, login):
             buffer = io.BytesIO()
             image.save(buffer, format='PNG')
             st.image(buffer.getvalue(), width=280)
-            st.info('After approving on your phone, click Continue below. Your Telegram two-step password may be required next; it is entered here on this page.')
+            st.info('After approving on your phone, this page updates automatically. Your Telegram two-step password may be required next; enter it here.')
             st.button('I have scanned the QR — continue to step 2', key='qr_refresh_' + account)
         elif status == 'password':
             st.markdown('### Step 2 of 3 · Enter your Telegram password')
@@ -74,4 +75,10 @@ def render_qr_login(root, account, login):
         if status not in ('saved', 'cancelled') and st.button('Cancel QR login', key='qr_cancel_' + account):
             job.cancel()
             st.session_state.pop(key, None)
+            st.experimental_rerun()
+
+        # Poll only while waiting on Telegram; stop on password entry so the
+        # user can type without reruns, and on confirmation before saving.
+        if status in ('starting', 'scan', 'checking_password'):
+            time.sleep(2)
             st.experimental_rerun()

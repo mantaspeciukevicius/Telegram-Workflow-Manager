@@ -631,13 +631,15 @@ if not forwards:
 
 # Weighted queues reload routes, pauses and ownership before every turn.
 from tgcf.backup_schedule import scheduled_names
+from tgcf.route_health import health, runnable
 
 def available_routes():
     latest_master = load_json(MASTER)
     latest_accounts = load_json(ACCOUNTS)
     paused_routes = load_optional_json(ROOT / '.tgcf_paused.json', {})
+    route_health = health(ROOT)
     return [f for f in get_forwards(latest_master, latest_accounts, account)
-            if not paused_routes.get(f['connection_id'])]
+            if not paused_routes.get(f['connection_id']) and runnable(f, account, route_health)]
 
 turns = scheduled_names(ROOT, account, available_routes, once=JOB.get('mode') == 'once')
 
