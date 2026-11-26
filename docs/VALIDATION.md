@@ -1,42 +1,58 @@
 # Validation scope
 
-This repository is a sanitized snapshot of the deployed TGCF customization. Python source compilation, Compose configuration, an isolated Streamlit demo and screenshot rendering are checked during documentation preparation. Existing production workers were left running.
+## Current automated checks
 
-No end-to-end Telegram forwarding test is performed for this public release: it would require private sessions and would send real messages. Public demo accounts have empty sessions. Upstream TGCF behavior and local scheduling should be tested with your own small, authorized route before production use.
+As of 27 November 2026, **83 offline tests pass** in the application's Python 3.10 container environment. Test cases use synthetic accounts, fake Telegram clients and temporary state. They do not require production session strings or send Telegram messages.
 
-## Chat coverage and shared-dump update
+Coverage includes:
 
-41 offline automated tests cover source/receiver distinctions, pauses, worker freshness/errors, history boundaries, username/ID aliases, bulk route creation, account assignment, preserving existing topic destinations and offsets, idempotent retries, conflict handling, loop detection, private settings and actual worker route selection. They use temporary directories and synthetic sessions with network disabled.
+- Source versus receiver coverage, account assignment, alias handling, bulk dump routing, conflict detection, loop prevention and preserved offsets/destinations.
+- Weighted history scheduling, cooldown rotation, interrupted-turn accounting, run-once execution and dynamic route changes.
+- Message copying, oversized captions, Unicode text limits, FloodWait retries, native invoices/Stories and source-link recovery for unavailable Stories.
+- Session authorization, revoked sessions, connectivity failures, credential changes, truthful status labels and worker refusal to launch unauthorized jobs.
+- QR expiration, two-step passwords, cancellation, identity checks, concurrent credential edits, persistence and the password-completion status race.
+- Dashboard password throttling and login controls.
+- Persistent suspension of sources no longer joined, route-change invalidation, explicit restricted-message fallback, preserved source references, unchanged blocked offsets and dashboard visibility while another route runs.
 
-A real Chromium/Streamlit test exercises the full Connections page: selecting a joined dump chat, adding a new source and also adding the dump to an existing topic route, retaining the original destination/offset, and rendering on desktop/mobile. Public screenshots come only from this isolated demo; Telegram queries are replaced with offline fixtures. Production verification checks the authenticated page, unchanged route/account/pause state and continued worker containers. It does not send messages or claim an end-to-end Telegram delivery test.
+Tests do not establish that every possible Telegram message type is supported, that delivery is exactly once, or that every configured route is currently accessible.
 
-To repeat the offline tests after building the Compose image:
+## Repeat the offline suite
+
+Build the Compose image, then run the suite with networking disabled and production state excluded from the mounts:
+
+```sh
+docker compose build tgcf-web
+TGCF_TEST_IMAGE=$(docker compose images -q tgcf-web)
+docker run --rm --network none --read-only --tmpfs /tmp:size=64m \
+  -e PYTHONPATH=/workspace/app/vendor -e PASSWORD=synthetic-demo-password \
+  -v "$PWD/app/vendor:/workspace/app/vendor:ro" \
+  -v "$PWD/app/worker_service.py:/workspace/app/worker_service.py:ro" \
+  -v "$PWD/tests:/workspace/tests:ro" -w /tmp "$TGCF_TEST_IMAGE" \
+  python -m unittest discover -s /workspace/tests -v
+```
+
+Use the application image, not bare system Python: TGCF's installed package metadata and historical dependencies are required.
+
+## Synthetic history-runner integration
+
+The actual runner can also be exercised with synthetic subprocesses, temporary configuration and no Telegram access:
 
 ```sh
 TGCF_TEST_IMAGE=$(docker compose images -q tgcf-web)
-docker run --rm --network none --read-only --tmpfs /tmp:size=64m \
-  -e PYTHONPATH=/vendor -e PASSWORD=synthetic-demo-password \
-  -v "$PWD/app/vendor:/vendor:ro" \
-  -v "$PWD/app/worker_service.py:/runner/worker_service.py:ro" \
-  -v "$PWD/tests:/tests:ro" -w /tmp "$TGCF_TEST_IMAGE" \
-  python -m unittest discover -s /tests -v
-```
-
-The unused-chat filter has offline checks for source and destination coverage, username/URL aliases, disabled routes, all destinations, and preservation of input data.
-
-The actual Streamlit picker was verified with synthetic chats: the checked filter hides both sources and destinations; clearing it makes destination chats selectable again. No Telegram messages were sent.
-
-Scheduling adds 12 offline checks covering 70/30 fairness with 1–200 dump routes, short normal turns, per-queue rotation, spare capacity, restart checkpoints, 50% custom shares, classification overrides, setting bounds, run-once and dynamic removal. The actual history runner was exercised with synthetic subprocesses and verified saved offsets without Telegram access.
-
-Run the synthetic subprocess integration separately (read-only source, isolated network):
-
-```sh
 docker run --rm --network none --read-only --tmpfs /tmp:size=64m \
   -e PYTHONPATH=/vendor \
   -v "$PWD/app/vendor:/vendor:ro" \
   -v "$PWD/app/tgcf_single_runner.py:/actual-runner.py:ro" \
   -v "$PWD/tests/check_runner_integration.py:/check.py:ro" \
-  tgcf-tgcf-web python /check.py
+  "$TGCF_TEST_IMAGE" python /check.py
 ```
 
-Priority settings are saved atomically under the shared configuration lock.
+## Deployment checks and limitations
+
+Recent deployment checks confirmed that the dashboard responds, joined-source failures become persistent blocks, a Premium restriction becomes a blocked route, user1 continues processing other routes, and user2 completes its history pass. These are point-in-time checks, not guarantees of future route health. A disconnected account remains disconnected until its owner reconnects it.
+
+Earlier production checks verified transfers after caption, invoice, empty-entry and Story fixes. QR authentication requires the user's approval and any two-step password; automated tests simulate those steps rather than operating a real account.
+
+Historical UI and screenshot checks used isolated synthetic accounts and joined-chat fixtures. The gallery has not been recaptured for the newest route-health and QR controls. It contains no production credentials or private chat identities.
+
+A maintainer should test a small, authorized route before broad deployment. Review source/destination access and private state independently; source-code tests cannot verify those permissions. Preserve encrypted private-state backups and never run original and restored workers against the same routes simultaneously.

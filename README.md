@@ -124,7 +124,11 @@ Run the offline login regression tests with `python3 -m unittest discover -s tes
 
 ### QR login without a larkbox monitor
 
-Open **Telegram Login** (primary account) or **Multi User** (additional accounts) on a PC. Expand **Log in with QR**, click **Generate new login QR**, then **Check login status / refresh QR display** to display it. On Android, select the intended Telegram account and open **Settings → Devices → Link Desktop Device** to scan and approve. Click **Check login status** again; if requested, submit the account's two-step verification password, then refresh status. Review the authorized account identity and click **Save this account session**.
+Open **Telegram Login** (primary account) or **Multi User** (additional accounts) on a PC and expand **Log in with QR**:
+
+1. **Step 1 of 3:** Generate a QR, then scan and approve it on your phone using **Telegram → Settings → Devices → Link Desktop Device**. Select the intended Telegram account on your phone first.
+2. **Step 2 of 3:** Enter the Telegram two-step verification password if requested. The page updates automatically while waiting for approval or password verification, and stops refreshing while you type.
+3. **Step 3 of 3:** Review the authorized identity and click **Finish login and save session**. Scanning alone does not save the backup-tool session.
 
 The server needs no monitor and no session-string copying. QR codes expire after about one minute; password entry times out after two minutes. Generating a replacement or cancelling stops the previous job. Credentials and temporary authorization state remain in the authenticated browser's server-side memory, not a public endpoint. Saved sessions use private state files; existing route assignments and offsets are retained. Known additional-account IDs must match, and concurrent credential changes are rejected before saving. Reloading/restarting the dashboard can interrupt an unfinished login; generate a new QR if needed.
 
@@ -134,4 +138,8 @@ History backups check whether their assigned account still has the source in its
 
 Known restrictions (protected content, Premium requirements, paid media and invalid media) block the route at the affected message instead of retrying it every round. Backup Control shows the reason and source message ID. To continue without that content, explicitly enable **Allow unavailable messages to be replaced by source links**, save the preference, then retry the route. The tool records a reference; it does not unlock, purchase or bypass restricted content. Network and unexpected errors are not skipped. A source-link fallback is reported separately from a successful content transfer.
 
-The route overview distinguishes blocked routes, failed attempts, caught-up checks and queued turns, and shows the last successful transfer and last source-link fallback. Historical progress remains unchanged. QR login now polls while waiting for approval/password verification, stops polling while you type a password, and avoids a password-completion status race.
+The **Backup Control** route overview distinguishes blocked routes, failed attempts, caught-up checks and queued turns, and shows the last successful transfer and last source-link fallback. Historical progress remains unchanged. QR login now polls while waiting for approval/password verification, stops polling while you type a password, and avoids a password-completion status race.
+
+### Validation and documentation
+
+The current offline suite contains **83 tests**, covering routing, scheduling, message recovery, authorization checks, QR login, dashboard login throttling, route suspension and explicit skip policies. See [validation scope and commands](docs/VALIDATION.md) and [setup and troubleshooting](docs/HOWTO.md). Screenshots are historical synthetic examples and may not show the newest controls.

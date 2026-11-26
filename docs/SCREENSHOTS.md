@@ -2,6 +2,8 @@
 
 Captured from isolated instances of the actual application with synthetic demonstration data. Production configuration and private account information are excluded.
 
+These are historical screenshots. They have not been regenerated for the latest QR-login steps, authorization checks, blocked-route recovery controls or transfer-health columns. See [HOWTO](HOWTO.md) for the current workflow.
+
 ## Dashboard
 
 ![Demo dashboard](screenshots/dashboard.png)

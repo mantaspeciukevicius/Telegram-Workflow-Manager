@@ -2,7 +2,26 @@
 
 ## Configure an account
 
-Create Telegram API credentials at my.telegram.org and use the Telegram Login page. Complete any Telegram login code and two-factor authentication yourself. The first account uses the main configuration; additional accounts use the separate accounts file. Accounts must already belong to the source and have write permission at the destination.
+Create Telegram API credentials at [my.telegram.org](https://my.telegram.org/) and save them on **Telegram Login**. Additional accounts can reuse the primary API credentials. The assigned account must belong to the source and have permission to post to the destination.
+
+### QR login on a headless server
+
+Open the dashboard on a PC; the server does not need a monitor. Use **Telegram Login** for the primary account and **Multi User** for additional accounts.
+
+1. Expand **Log in with QR** and select **Generate new login QR**.
+2. On Android, select the intended Telegram account, then **Settings → Devices → Link Desktop Device**. Scan and approve the QR displayed on your PC.
+3. The dashboard updates automatically. If a two-step password is required, enter it in **Step 2 of 3** and submit it. This is your Telegram password, not a phone unlock PIN or login code.
+4. At **Step 3 of 3**, verify the account identity and select **Finish login and save session**.
+
+QR approval alone does not save the session. QR codes expire after about one minute; the password-entry wait times out after two minutes. Cancel or generate a new QR to restart. A known additional-account ID mismatch or concurrent credential edit prevents saving.
+
+Additional accounts also support phone-code login: save their phone number, select **Send login code**, then **Complete login**, including the two-step password if requested. The primary page also accepts a session string generated locally on a trusted machine. Do not put codes, passwords, session strings or QR tokens into GitHub issues or screenshots.
+
+### Saved sessions and reconnection
+
+**Verify saved session** checks Telegram authorization without requesting another login code. A saved string is not proof that it is authorized. A recent successful check is displayed for five minutes. Revoked sessions show **Login required**; connectivity errors have a separate status.
+
+Removing the backup tool from Telegram's Devices list invalidates its session. Reconnect using QR or phone-code login; keep the authorized backup-tool session if you want backups to continue. Workers notice changed saved credentials and retry automatically without resetting offsets. User3 or any other disconnected account can remain disconnected while other accounts work normally.
 
 ## Add a route
 
@@ -45,9 +64,36 @@ A saved offset records history progress. Pending offset requests are applied by 
 
 Check `docker compose ps` and `docker compose logs --tail 100 tgcf-user1`. Ensure each connection is assigned, enabled and not paused. A stale runtime report means the worker may have stopped; investigate before issuing another job. The account lock prevents a second scheduler for the same account.
 
-## Telegram errors
+## Blocked routes and Telegram errors
 
-FloodWait is a Telegram-imposed delay: wait for the displayed cooldown. Invalid peers usually indicate the wrong account, missing membership, a migrated chat ID or missing destination permission. Expired/revoked sessions require a fresh account login. Never publish session strings in issues or screenshots.
+History routes whose source is no longer in the assigned account's joined chats are suspended automatically. Their configuration and saved offsets remain intact. To restore one, rejoin with the assigned account and select **Backup Control → Blocked routes · recovery and skip preferences → Retry route from saved progress**. This does not override an account or route pause. Source, destination or assignment changes invalidate the old suspension.
+
+Protected content, Premium requirements, paid media and recognized invalid-media failures block the route at the affected message rather than retrying it every round. No protected content is unlocked or purchased.
+
+To deliberately continue without unavailable content:
+
+1. Expand **Blocked routes · recovery and skip preferences** in Backup Control.
+2. Review the reason and blocked source message ID.
+3. Enable **Allow unavailable messages to be replaced by source links (content will not be backed up)**.
+4. Select **Save skip preference**, then **Retry route from saved progress**.
+
+This is a per-route preference for recognized restrictions. It posts a source reference instead of the unavailable content, then advances progress. It is off by default. Network failures and unexpected errors are not silently skipped. Source links can also become inaccessible later and are not copies of the media.
+
+FloodWait is a Telegram-imposed delay; wait for the cooldown. Oversized captions are preserved as text replies to copied files. Invoices and shared Stories use native forwarding; an unforwardable Story can be represented by its source link. Empty entries with no text or media advance without sending an empty message.
+
+### Understand Backup Control health
+
+| Display | Meaning / action |
+| --- | --- |
+| Waiting for turn | Route is enabled and queued; account/route pauses are shown separately |
+| Caught up · last checked | The last history pass reached the available end; newer messages may arrive afterward |
+| Blocked · source unavailable | Assigned account is no longer joined; rejoin before retrying |
+| Blocked · restriction reason | Review the affected message and choose whether to retry or explicitly allow source-link fallback |
+| Failed · retry scheduled | An unexpected failure was recorded; review details and logs |
+| Login required | Reconnect the assigned account |
+| Session verification unavailable | Authorization could not be checked; investigate connectivity |
+
+**Last successful transfer** and **Last source-link fallback** are separate. A reference to unavailable content does not count as a successful content transfer. These timestamps begin when the new health reporting records events; older transfers may have no timestamp. A running container alone is not proof that every route is healthy.
 
 ## Persistence
 
