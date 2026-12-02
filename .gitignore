@@ -9,3 +9,4 @@ app/*.lock
 __pycache__/
 *.pyc
 .env
+app/.tgcf_invite_inbox/

@@ -4,6 +4,7 @@ from pathlib import Path
 import streamlit as st
 from tgcf.accounts import account_ids, account_label
 from tgcf.state_store import locked, read_json, update_json, atomic_json
+from tgcf.web_ui.invite_inbox import render_invite_inbox
 from tgcf.web_ui.password import check_password
 from tgcf.config import read_config, write_config
 
@@ -108,6 +109,7 @@ def dashboard():
             activity.update(read_json(ROOT / '.tgcf_multi' / account / '.tgcf_activity.json', {}))
     except (ValueError, OSError):
         st.error('Cannot read configuration or status. Reload before using controls.'); st.stop()
+    render_invite_inbox(st, ROOT, accounts)
     with st.expander('Forwarding settings'):
         config = read_config()
         with st.form('worker_settings'):

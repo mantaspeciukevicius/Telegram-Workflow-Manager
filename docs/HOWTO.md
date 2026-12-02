@@ -95,6 +95,22 @@ FloodWait is a Telegram-imposed delay; wait for the cooldown. Oversized captions
 
 **Last successful transfer** and **Last source-link fallback** are separate. A reference to unavailable content does not count as a successful content transfer. These timestamps begin when the new health reporting records events; older transfers may have no timestamp. A running container alone is not proof that every route is healthy.
 
+## Invite inbox
+
+1. Choose a destination group or channel where the three participating accounts can post. Find its signed numeric ID under **Connections → Chat & channel list**.
+2. In **Backup Control → Invite inbox**, enter the ID and an optional forum topic ID. Select **Enable invite inbox** and save.
+3. Check each account’s status and the **Next scheduled check**. The first pass indexes existing destination messages and records the latest post in each source. Subsequent passes collect new invites from joined groups and channels about every six hours.
+
+The standard Compose setup includes the service. When upgrading an existing deployment, start or check it from the Compose directory.
+
+```sh
+docker compose up -d --build tgcf-invites
+docker compose ps tgcf-invites
+docker compose logs --tail 50 tgcf-invites
+```
+
+If an account reports a login or posting problem, verify its saved session and destination permissions. Duplicates, Telegram-marked paid subscriptions, invoice posts and protected messages are skipped. Keep `app/.tgcf_invite_inbox/` with the private runtime backup to preserve destination-specific deduplication and source checkpoints.
+
 ## Persistence
 
 Keep the entire private runtime configuration, accounts, offsets and sessions under `app` in an encrypted backup. The Docker image alone does not contain this state. Restore with workers stopped and start only after verifying destination assignments. Never run the original and restored forwarding stack simultaneously against the same routes.

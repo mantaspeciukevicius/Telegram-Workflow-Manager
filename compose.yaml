@@ -110,3 +110,19 @@ services:
     volumes:
       - ./app:/opt/my-tgcf
     command: ["python", "/opt/my-tgcf/worker_service.py", "--extras"]
+
+  tgcf-invites:
+    build: .
+    container_name: tgcf-invites
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
+    working_dir: /opt/my-tgcf
+    environment:
+      TZ: Europe/Vilnius
+      PYTHONPATH: /opt/my-tgcf/vendor
+    volumes:
+      - ./app:/opt/my-tgcf
+    command: ["python", "/opt/my-tgcf/run_invite_inbox.py"]

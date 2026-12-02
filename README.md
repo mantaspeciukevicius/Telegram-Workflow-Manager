@@ -13,6 +13,7 @@ A self-hosted Telegram forwarding and history-backup tool with Docker workers an
 - Connection-to-account assignments, per-account pauses and per-connection controls.
 - A joined-chat list that distinguishes source backups from receivers, with destinations, account assignment and worker/paused status.
 - One shared dump destination for miscellaneous chats, with bulk setup and an option to add it to existing topic routes without resetting progress.
+- An invite inbox that scans joined chats every six hours, deduplicates invite links across accounts, and filters Telegram-marked paid subscriptions and invoice posts.
 - Weighted normal/dump queues with configurable time shares and session limits, persistent rotation, and cooldown handling that keeps later routes reachable.
 - Saved offsets, progress reports, activity history and Telegram FloodWait visibility, with retries of the same message after rate limits.
 - Recovery from oversized media captions: preserve the file and send the complete caption in text replies.
@@ -49,6 +50,9 @@ flowchart LR
   UI[Streamlit control panel] --> State[Locked JSON configuration / requests]
   State --> Scheduler[Docker account services]
   Scheduler --> Runner[TGCF / Telethon runner]
+  State --> Invites[Docker invite inbox]
+  Invites --> Telegram
+  Invites --> Progress
   Runner --> Telegram[Authorized Telegram sources and destinations]
   Runner --> Progress[Offsets / activity / logs]
   Progress --> UI
@@ -69,6 +73,12 @@ Optionally include existing backups: the dump is added as another destination wh
 Duplicate submissions are idempotent, conflicting edits are rejected, and self/transitive forwarding loops are detected using known chat aliases. Each assigned account still needs access to the source and permission to post to the dump. See [setup and troubleshooting](docs/HOWTO.md) for the full workflow.
 
 More interface views: [screenshot gallery](docs/SCREENSHOTS.md).
+
+## Invite inbox
+
+Open **Backup Control → Invite inbox**, select **Enable invite inbox**, and enter a destination chat ID. Give each participating account permission to post there. The `tgcf-invites` Docker service checks all three account slots every six hours and saves each distinct private chat or shared-folder invite once. It checks existing destination messages for duplicates and tracks progress between runs. On first discovery, a source starts at its latest message so the inbox collects new posts.
+
+The worker skips Telegram-marked paid subscriptions, invoice posts and Telegram-protected messages. It forwards the original post when all its invites are eligible. For a mix of eligible and skipped links, or an invite found only in a button, it posts the eligible new links. The Docker service runs the schedule independently of the dashboard and Codex. [Setup and troubleshooting](docs/HOWTO.md#invite-inbox)
 
 ## Operations and recovery
 
@@ -118,7 +128,7 @@ Before starting a history or live job, workers verify saved user sessions withou
 
 The web UI allows five login attempts per minute across browser sessions in a single web-server process. Reconnecting does not reset the limit; a process restart does. The shared limit can temporarily delay legitimate logins during an attack. Existing authenticated sessions retain access.
 
-All five Compose services block privilege escalation with `no-new-privileges` and drop the `NET_RAW` capability. Apply these settings to existing containers by recreating them with `docker compose up -d --no-build --force-recreate`. Restrict access to the application directory and protect configuration backups: Telegram session strings grant account access. These controls do not revoke previously stolen sessions; review active devices in Telegram separately.
+All Compose services block privilege escalation with `no-new-privileges` and drop the `NET_RAW` capability. Apply these settings to existing containers by recreating them with `docker compose up -d --no-build --force-recreate`. Restrict access to the application directory and protect configuration backups: Telegram session strings grant account access. These controls do not revoke previously stolen sessions; review active devices in Telegram separately.
 
 Run the offline login regression tests with `python3 -m unittest discover -s tests -p test_login_throttle.py`.
 
