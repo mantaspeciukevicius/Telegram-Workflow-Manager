@@ -16,8 +16,10 @@ def fingerprint(login):
 
 
 async def check_session(login):
-    if not login.get('SESSION_STRING'):
+    if login.get('user_type') == 0:
         return 'unchecked' if login.get('BOT_TOKEN') else 'not_logged_in'
+    if not login.get('SESSION_STRING'):
+        return 'unchecked' if login.get('user_type') is None and login.get('BOT_TOKEN') else 'not_logged_in'
     client = None
     try:
         client = TelegramClient(StringSession(login['SESSION_STRING']), login['API_ID'], login['API_HASH'])
@@ -44,8 +46,9 @@ def record_check(root, account, login, status):
 
 
 def session_label(root, account, login):
-    if not login.get('SESSION_STRING'):
-        return 'Bot token saved · not verified' if login.get('BOT_TOKEN') else 'Login required'
+    if login.get('user_type') == 0 or not login.get('SESSION_STRING'):
+        uses_bot = login.get('user_type') != 1 and login.get('BOT_TOKEN')
+        return 'Bot token saved · not verified' if uses_bot else 'Login required'
     entry = read_json(Path(root) / '.tgcf_session_health.json', {}).get(account, {})
     if entry.get('fingerprint') != fingerprint(login):
         return 'Session saved · not verified'

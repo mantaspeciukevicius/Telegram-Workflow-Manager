@@ -3,10 +3,21 @@
 import unittest
 from types import SimpleNamespace
 
+from telethon.tl.types import MessageEntityUrl
+
 from tgcf.invite_links import has_invoice_link, invite_keys, invite_url
 
 
 class InviteLinksTests(unittest.TestCase):
+    def test_literal_url_entity_uses_utf16_and_excludes_adjacent_punctuation(self):
+        url = 'https://t.me/+InviteToken'
+        prefix = '🚀 Join '
+        entity = MessageEntityUrl(offset=len(prefix.encode('utf-16-le')) // 2, length=len(url))
+        for suffix in ('—comment', '-comment', '。', '🚀'):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(invite_keys(SimpleNamespace(
+                    message=prefix + url + suffix, entities=[entity]
+                )), {'chat:InviteToken'})
     def test_chat_aliases_are_identical_but_tokens_remain_case_sensitive(self):
         message = SimpleNamespace(raw_text=(
             "https://t.me/+Ab_cd-01, telegram.me/joinchat/Ab_cd-01. "

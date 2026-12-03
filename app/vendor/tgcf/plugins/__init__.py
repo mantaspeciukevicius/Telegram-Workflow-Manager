@@ -78,6 +78,9 @@ def load_plugins() -> Dict[str, TgcfPlugin]:
             logging.error(
                 f"{plugin_id} is not a first party plugin. Third party plugins are not supported."
             )
+            if plugin_id == "filter":
+                raise
+            continue
         else:
             logging.info(f"First party plugin {plugin_id} loaded!")
 
@@ -112,6 +115,9 @@ async def apply_plugins(message: Message) -> TgcfMessage:
                 ntm = plugin.modify(tm)
         except Exception as err:
             logging.error(f"Failed to apply plugin {_id}. \n {err} ")
+            if _id == "filter":
+                tm.clear()
+                raise
         else:
             logging.info(f"Applied plugin {_id}")
             if not ntm:

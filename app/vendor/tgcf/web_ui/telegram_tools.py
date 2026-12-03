@@ -10,12 +10,12 @@ def account_login(master, accounts, account):
         raise ValueError('Assign a Telegram account first')
     user = accounts[account]
     primary = master['login']
-    return {'API_ID': primary['API_ID'] if user.get('reuse_user1_api', True) else int(user.get('api_id') or 0),
-            'API_HASH': primary['API_HASH'] if user.get('reuse_user1_api', True) else user.get('api_hash', ''),
+    return {'API_ID': primary.get('API_ID', 0) if user.get('reuse_user1_api', True) else int(user.get('api_id') or 0),
+            'API_HASH': primary.get('API_HASH', '') if user.get('reuse_user1_api', True) else user.get('api_hash', ''),
             'SESSION_STRING': user.get('session_string', ''), 'user_type': 1}
 
 async def query(login, source=None):
-    if not login.get('SESSION_STRING'):
+    if login.get('user_type') == 0 or not login.get('SESSION_STRING'):
         raise ValueError('This tool requires a saved user session')
     client = TelegramClient(StringSession(login['SESSION_STRING']), login['API_ID'], login['API_HASH'])
     try:

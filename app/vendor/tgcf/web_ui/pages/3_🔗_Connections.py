@@ -5,6 +5,7 @@ from pathlib import Path
 from tgcf.web_ui.telegram_tools import account_login, query, chat_usage
 import streamlit as st
 from tgcf.config import Forward, read_config, write_config
+from tgcf.backup_routes import save_connection
 from tgcf.state_store import locked, read_json, atomic_json
 from tgcf.web_ui.password import check_password
 from tgcf.web_ui.utils import get_list, get_string
@@ -29,11 +30,14 @@ for index, forward in enumerate(config.forwards):
     key = forward.connection_id
     with st.expander(forward.con_name or 'Connection ' + str(index + 1)):
         with st.form('edit_' + key):
-            forward.con_name = st.text_input('Name', value=forward.con_name)
-            forward.use_this = st.checkbox('Enabled', value=forward.use_this)
-            forward.source = st.text_input('Source ID or username', value=str(forward.source)).strip()
-            forward.dest = get_list(st.text_area('Destination IDs or usernames, one per line', value=get_string(forward.dest)))
-            forward.end = int(st.number_input('End message ID (0 means no limit)', min_value=0, value=int(forward.end or 0)))
+            fields = {
+                'con_name': st.text_input('Name', value=forward.con_name),
+                'use_this': st.checkbox('Enabled', value=forward.use_this),
+                'source': st.text_input('Source ID or username', value=str(forward.source)).strip(),
+                'dest': get_list(st.text_area('Destination IDs or usernames, one per line', value=get_string(forward.dest))),
+                'end': int(st.number_input('End message ID (0 means no limit)', min_value=0, value=int(forward.end or 0))),
+            }
+            st.caption('Changing the source starts the new chat’s history at message zero.')
             submitted = st.form_submit_button('Save connection')
         st.caption('Current offset: ' + str(forward.offset))
         with locked(ROOT):
@@ -41,16 +45,15 @@ for index, forward in enumerate(config.forwards):
         if key in pending:
             st.info('Offset change queued for next start: ' + str(pending[key]))
         if submitted:
-            if not forward.source or not forward.dest:
-                st.error('Supply a source and at least one destination.')
-            elif forward.end and forward.end < forward.offset:
-                st.error('End must be zero or at least the current offset.')
-            else:
-                try:
-                    write_config(config)
-                    st.success('Saved')
-                except ValueError:
-                    st.error('Configuration changed elsewhere. Reload before saving.')
+            try:
+                joined_rows = [row for cache in st.session_state if cache.startswith('joined_channels_')
+                               for row in st.session_state[cache]]
+                changed_source = save_connection(ROOT, forward.dict(), fields, joined_rows)
+                st.success('Saved. History starts at message zero for the new source.' if changed_source else 'Saved')
+            except ValueError as exc:
+                st.error(str(exc))
+            except OSError:
+                st.error('Could not save the connection. Check file permissions.')
         with st.form('offset_' + key):
             offset = int(st.number_input('Requested offset', min_value=0, value=int(forward.offset)))
             confirm = st.checkbox('I understand changing the offset can repeat or skip messages')

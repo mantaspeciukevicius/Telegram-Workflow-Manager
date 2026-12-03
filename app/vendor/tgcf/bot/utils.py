@@ -9,11 +9,12 @@ from tgcf.config import Forward
 
 
 def admin_protect(org_func):
-    """Decorate to restrict non admins from accessing the bot."""
+    """Restrict administrative commands to private chats with an admin."""
 
     async def wrapper_func(event):
         """Wrap the original function."""
-        logging.info(f"Applying admin protection! Admins are {config.ADMINS}")
+        if not event.is_private:
+            raise events.StopPropagation
         if event.sender_id not in config.ADMINS:
             await event.respond("You are not authorized.")
             raise events.StopPropagation

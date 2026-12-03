@@ -163,5 +163,13 @@ if check_password(st):
             "You can have blank lines inside header and footer, to make space between the orignal message and captions."
         )
 
-    if st.button("Save", disabled=not replace_valid):
+    filter_valid = True
+    if CONFIG.plugins.filter.check:
+        try:
+            CONFIG.plugins.filter.text.validate_patterns()
+        except ValueError as error:
+            filter_valid = False
+            st.error(str(error))
+
+    if st.button("Save", disabled=not (replace_valid and filter_valid)):
         write_config(CONFIG)

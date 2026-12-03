@@ -88,12 +88,16 @@ def account_service(account):
     import fcntl
     handle = (ROOT / ('.tgcf_service_' + account + '.lock')).open('a')
     try: fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError: raise SystemExit('An account service already exists')
+    except BlockingIOError:
+        handle.close()
+        raise SystemExit('An account service already exists')
     process = None
     spec = {'mode': 'auto', 'scope': 'enabled'}
     last_request = None
     next_run = 0
     live_signature = None
+    running_credentials = None
+    running_plugins = None
     checked_credentials = None
     try:
         while not STOP:
@@ -137,8 +141,15 @@ def account_service(account):
                 next_run = 0
                 time.sleep(2); continue
             mode = spec.get('mode', 'auto')
-            signature = json.dumps([selected(master, accounts, account, spec.get('scope')), connections_paused], sort_keys=True)
-            if mode == 'live' and process and signature != live_signature:
+            login = account_login(master, accounts, account)
+            credentials = fingerprint(login)
+            plugins = master.get('plugins')
+            signature = json.dumps([
+                selected(master, accounts, account, spec.get('scope')), connections_paused,
+                {key: master.get(key) for key in ('live', 'admins', 'show_forwarded_from', 'bot_messages')},
+            ], sort_keys=True)
+            if process and (credentials != running_credentials or plugins != running_plugins
+                            or (mode == 'live' and signature != live_signature)):
                 stop_process(process); process = None; next_run = 0
             if process and process.poll() is not None:
                 rc = process.returncode
@@ -149,11 +160,10 @@ def account_service(account):
                     update_json(ROOT / '.tgcf_worker_modes.json', lambda data: data.update({account: {'mode': 'auto', 'scope': 'enabled'}}), {})
                     spec = {'mode': 'auto', 'scope': 'enabled'}
                 publish(account, state='error' if rc else 'round_complete', message=f'Last run exit code {rc}; next cycle in five minutes', connection_ids=[])
-            login = account_login(master, accounts, account)
-            if process is None and fingerprint(login) != checked_credentials:
+            if process is None and credentials != checked_credentials:
                 next_run = 0
             if process is None and time.monotonic() >= next_run:
-                checked_credentials = fingerprint(login)
+                checked_credentials = credentials
                 status = asyncio.run(check_session(login))
                 record_check(ROOT, account, login, status)
                 if status in ('not_logged_in', 'verification_error'):
@@ -170,11 +180,16 @@ def account_service(account):
                 publish(account, mode='live' if mode == 'live' else 'past', connection_ids=[])
                 process = subprocess.Popen(args, cwd=ROOT, env=env, start_new_session=True)
                 live_signature = signature
+                running_credentials = credentials
+                running_plugins = plugins
                 next_run = time.monotonic() + 300
             time.sleep(2)
     finally:
-        stop_process(process)
-        publish(account, state='stopped', message='Worker service stopped', connection_ids=[])
+        try:
+            stop_process(process)
+            publish(account, state='stopped', message='Worker service stopped', connection_ids=[])
+        finally:
+            handle.close()
 
 
 def extras_service():

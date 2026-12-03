@@ -1,26 +1,35 @@
 """Verify invite deduplication and forwarding without Telegram access."""
 
 import asyncio
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+from telethon.errors import ChatForwardsRestrictedError, ChatSendPhotosForbiddenError
 from telethon.tl import functions, types
 
-from tgcf.invite_inbox import InboxState, InviteInbox
+from tgcf import invite_inbox
+from tgcf.invite_inbox import InboxState, InviteInbox, PENDING_TTL
 from tgcf.invite_links import invite_keys
+from tgcf.state_store import atomic_json
 
 
 class FakeClient:
-    def __init__(self, history=(), send_error=None, invite_previews=None):
+    def __init__(self, history=(), send_error=None, invite_previews=None, forward_error=None):
         self.history = history
+        self.history_reads = 0
         self.requests = []
         self.checked_invites = []
         self.send_error = send_error
+        self.forward_error = forward_error
         self.invite_previews = invite_previews or {}
 
     async def iter_messages(self, destination, *, min_id, reverse):
+        self.history_reads += 1
         assert reverse
         for message in self.history:
             if message.id > min_id:
@@ -35,6 +44,8 @@ class FakeClient:
                 raise preview
             return preview or invite_preview()
         self.requests.append(request)
+        if self.forward_error and isinstance(request, functions.messages.ForwardMessagesRequest):
+            raise self.forward_error
         if self.send_error:
             raise self.send_error
 
@@ -51,6 +62,117 @@ def telegram_message(message_id, text):
 
 
 class InviteInboxTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rate_limit_retries_only_the_account_that_hit_it(self):
+        class EndOfTest(Exception):
+            pass
+
+        seen = []
+        clock = [1]
+
+        async def poll(inbox, account, master, accounts, retry_at, cooldown_path):
+            seen.append((account, clock[0]))
+            if account == 'user1' and clock[0] == 1:
+                retry_at[account] = clock[0] + 12
+                return invite_inbox.RATE_LIMITED
+            return 'Watching joined groups and channels'
+
+        async def advance(seconds):
+            if len(seen) == 4:
+                raise EndOfTest
+            clock[0] += seconds
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            atomic_json(root / invite_inbox.CONFIG_FILE, {'enabled': True, 'destination': -100})
+            atomic_json(root / 'tgcf.config.json', {})
+            atomic_json(root / 'tgcf.accounts.json', {})
+            with patch.object(invite_inbox, '_poll_account', poll), patch.object(
+                invite_inbox, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0])
+            ), patch.object(invite_inbox.asyncio, 'sleep', advance):
+                with self.assertRaises(EndOfTest):
+                    await invite_inbox.run(root)
+            self.assertEqual(invite_inbox.read_status(root)['state'], 'watching')
+        self.assertEqual(seen, [('user1', 1), ('user2', 1), ('user3', 1), ('user1', 13)])
+
+    async def test_pacing_spaces_consecutive_rpc_requests(self):
+        from telethon.sessions import StringSession
+
+        client = invite_inbox.PacedInviteClient(StringSession(), 1, 'example')
+        calls = []
+        clock = [10]
+
+        async def advance(seconds):
+            clock[0] += seconds
+
+        async def request(client, request, **kwargs):
+            calls.append((request, clock[0]))
+
+        with patch.object(invite_inbox, 'time', SimpleNamespace(monotonic=lambda: clock[0])), patch.object(
+            invite_inbox.asyncio, 'sleep', advance
+        ), patch.object(invite_inbox.TelegramClient, '__call__', request):
+            await asyncio.gather(client('first chat'), client('second chat'), client('third chat'))
+        self.assertEqual(calls, [('first chat', 10), ('second chat', 13), ('third chat', 16)])
+
+    async def test_single_new_message_uses_dialog_snapshot(self):
+        top = types.Message(id=41, peer_id=types.PeerChannel(5),
+                            date=datetime.now(timezone.utc), message='https://t.me/+FromDialog')
+        source = SimpleNamespace(message=top, input_entity='source')
+        client = FakeClient()
+        messages = [message async for message in invite_inbox.new_source_messages(client, source, 40)]
+        self.assertEqual(messages, [top])
+        self.assertEqual(client.history_reads, 0)
+
+    async def test_unpriced_member_preview_does_not_consume_invite(self):
+        message = telegram_message(301, 'https://t.me/+UnknownPrice')
+        member = FakeClient(invite_previews={
+            'UnknownPrice': types.ChatInviteAlready(chat=types.ChatEmpty(id=100)),
+        })
+        self.assertTrue(await self.deliver(member, 'user1:7', message))
+        self.assertEqual(member.requests, [])
+        nonmember = FakeClient()
+        self.assertTrue(await self.deliver(nonmember, 'user2:8', message))
+        self.assertEqual(len(nonmember.requests), 1)
+
+    async def test_paused_account_cannot_deliver(self):
+        self.inbox.account_active = lambda account: account != 'user1'
+        client = FakeClient()
+        self.assertFalse(await self.deliver(client, 'user1:7', telegram_message(302, 'https://t.me/+Paused')))
+        self.assertEqual(client.checked_invites, [])
+        self.assertEqual(client.requests, [])
+
+    async def test_expired_reservation_allows_another_account_to_copy(self):
+        message = telegram_message(303, 'https://t.me/+OldReservation')
+        with self.assertRaises(OSError):
+            await self.deliver(FakeClient(send_error=OSError('offline')), 'user1:7', message)
+        with self.state.db:
+            self.state.db.execute('UPDATE pending_started SET created_at=?', (time.time() - PENDING_TTL - 1,))
+        client = FakeClient()
+        self.assertTrue(await self.deliver(client, 'user2:8', message))
+        self.assertEqual(len(client.requests), 1)
+
+    async def test_destination_rejecting_photo_gets_text_in_general_topic(self):
+        self.inbox.topic = 1
+        client = FakeClient(forward_error=ChatSendPhotosForbiddenError(request=None))
+        message = telegram_message(304, 'Caption with https://t.me/+PhotoInvite')
+        self.assertTrue(await self.deliver(client, 'user1:7', message))
+        self.assertEqual(len(client.requests), 2)
+        self.assertIsInstance(client.requests[1], functions.messages.SendMessageRequest)
+        self.assertEqual(client.requests[1].message, message.raw_text)
+        self.assertIsNone(client.requests[1].reply_to)
+
+    async def test_oversized_protected_copy_batches_links(self):
+        message = telegram_message(305, 'Caption')
+        message.noforwards = True
+        message.entities = [SimpleNamespace(url=f'https://t.me/+{i:03d}' + 'A' * 40) for i in range(100)]
+        client = FakeClient()
+        self.assertTrue(await self.deliver(client, 'user1:7', message))
+        self.assertGreater(len(client.requests), 1)
+        saved = set()
+        for request in client.requests:
+            self.assertLessEqual(len(request.message.encode('utf-16-le')) // 2, 4096)
+            saved.update(invite_keys(telegram_message(1, request.message)))
+        self.assertEqual(saved, invite_keys(message))
+
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -82,6 +204,7 @@ class InviteInboxTests(unittest.IsolatedAsyncioTestCase):
         requests = first_client.requests + second_client.requests
         self.assertEqual(len(requests), 1)
         self.assertIsInstance(requests[0], functions.messages.ForwardMessagesRequest)
+        self.assertEqual(first_client.history_reads + second_client.history_reads, 1)
         self.assertEqual(self.state.copied, 1)
 
     async def test_poll_scans_more_than_fifty_messages_through_the_dialog_snapshot(self):
@@ -155,12 +278,87 @@ class InviteInboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(request, functions.messages.SendMessageRequest)
         self.assertIn("https://t.me/+ButtonExample", request.message)
 
+    async def test_protected_channel_copies_caption_and_supplies_hidden_invites(self):
+        self.source.entity.noforwards = True
+        client = FakeClient()
+        caption = "Details about the event\nJoin at https://t.me/+VisibleExample"
+        message = SimpleNamespace(id=501, message=caption)
+        message.entities = [SimpleNamespace(url="https://t.me/+HiddenExample")]
+        message.reply_markup = SimpleNamespace(rows=[SimpleNamespace(buttons=[
+            SimpleNamespace(url="https://t.me/+ButtonExample")
+        ])])
+
+        self.assertTrue(await self.deliver(client, "first", message))
+        self.assertTrue(await self.deliver(FakeClient(), "second", message))
+
+        self.assertEqual(len(client.requests), 1)
+        request = client.requests[0]
+        self.assertIsInstance(request, functions.messages.SendMessageRequest)
+        self.assertTrue(request.message.startswith(caption))
+        self.assertEqual(request.message.count("https://t.me/+VisibleExample"), 1)
+        self.assertEqual(invite_keys(SimpleNamespace(message=request.message)), invite_keys(message))
+        self.assertEqual(self.state.copied, 1)
+
+    async def test_protected_message_with_paid_and_seen_invites_only_posts_new_free_link(self):
+        existing = telegram_message(200, "https://t.me/+ExistingExample")
+        paid = invite_preview(types.StarsSubscriptionPricing(period=2592000, amount=100))
+        client = FakeClient(history=[existing], invite_previews={"PaidExample": paid})
+        message = telegram_message(
+            501, "https://t.me/+ExistingExample https://t.me/+PaidExample https://t.me/+FreeExample"
+        )
+        message.noforwards = True
+
+        self.assertTrue(await self.deliver(client, "account", message))
+
+        self.assertEqual(len(client.requests), 1)
+        request = client.requests[0]
+        self.assertIsInstance(request, functions.messages.SendMessageRequest)
+        self.assertEqual(invite_keys(SimpleNamespace(message=request.message)), {"chat:FreeExample"})
+
+    async def test_forward_restriction_from_telegram_falls_back_to_copy(self):
+        client = FakeClient(forward_error=ChatForwardsRestrictedError(request=None))
+        message = telegram_message(501, "Read these details and join https://t.me/+FallbackExample")
+
+        self.assertTrue(await self.deliver(client, "account", message))
+
+        self.assertEqual(len(client.requests), 2)
+        forward, copied = client.requests
+        self.assertIsInstance(forward, functions.messages.ForwardMessagesRequest)
+        self.assertIsInstance(copied, functions.messages.SendMessageRequest)
+        self.assertEqual(copied.message, message.raw_text)
+        self.assertEqual(self.state.copied, 1)
+
+    async def test_failed_fallback_resumes_text_send_with_same_random_id(self):
+        client = FakeClient(
+            send_error=OSError("interrupted"), forward_error=ChatForwardsRestrictedError(request=None),
+        )
+        message = telegram_message(501, "Read these details and join https://t.me/+FallbackRetry")
+
+        with self.assertRaises(OSError):
+            await self.deliver(client, "account", message)
+        self.assertEqual(len(client.requests), 2)
+        first_copy = client.requests[-1]
+        self.assertIsInstance(first_copy, functions.messages.SendMessageRequest)
+        self.assertEqual(self.state.copied, 0)
+
+        self.inbox = InviteInbox(self.state, destination=-456)
+        retry = FakeClient(forward_error=ChatForwardsRestrictedError(request=None))
+        self.assertTrue(await self.deliver(retry, "account", message))
+
+        self.assertEqual(len(retry.requests), 1)
+        second_copy = retry.requests[0]
+        self.assertIsInstance(second_copy, functions.messages.SendMessageRequest)
+        self.assertEqual(second_copy.random_id, first_copy.random_id)
+        self.assertEqual(second_copy.message, first_copy.message)
+        self.assertEqual(self.state.copied, 1)
+
     async def test_message_with_invoice_or_buy_button_is_skipped(self):
         invoice = telegram_message(501, "https://t.me/+InvoiceExample")
         invoice.media = types.MessageMediaInvoice(
             title="Subscribe", description="Recurring access", currency="XTR",
             total_amount=100, start_param="",
         )
+        invoice.noforwards = True
         button = telegram_message(502, "https://t.me/+BuyButtonExample")
         button.reply_markup = types.ReplyInlineMarkup(rows=[types.KeyboardButtonRow(
             buttons=[types.KeyboardButtonBuy(text="Subscribe")],

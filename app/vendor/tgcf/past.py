@@ -5,8 +5,11 @@
 """
 
 import asyncio
+import json
 import logging
+import os
 import time
+from functools import partial
 
 from telethon import TelegramClient
 from telethon.errors.rpcerrorlist import FloodWaitError
@@ -14,8 +17,11 @@ from telethon.tl.custom.message import Message
 from telethon.tl.patched import MessageService
 
 from tgcf.activity import activity
-from tgcf.route_health import block, report, restriction, skip_allowed, source_link
+from tgcf.route_health import (
+    HistoryReceipts, block, history_route_current, report, restriction, skip_allowed, source_link, state_root,
+)
 from tgcf.backup_routes import peer_key
+from tgcf.session_health import fingerprint
 from tgcf import config
 from tgcf import storage as st
 from tgcf.config import CONFIG, get_SESSION, write_config
@@ -23,10 +29,24 @@ from tgcf.plugins import apply_plugins
 from tgcf.utils import clean_session_files, send_message
 
 
+class HistoryRouteStopped(Exception):
+    """The active route was paused or replaced while its child was running."""
+
+
+def ensure_history_route(connection_id):
+    binding = os.environ.get('TGCF_HISTORY_BINDING')
+    if binding and not history_route_current(
+        state_root(), os.environ['TGCF_ACCOUNT'], connection_id,
+        json.loads(binding), check_pauses=True,
+    ):
+        raise HistoryRouteStopped
+
+
 async def send_message_flood_safe(dest, tm, connection_id=None):
     """Send one message and retry the SAME message after Telegram FloodWait."""
     while True:
         try:
+            ensure_history_route(connection_id)
             return await send_message(dest, tm)
 
         except FloodWaitError as fwe:
@@ -79,6 +99,10 @@ async def forward_job() -> None:
         client: TelegramClient
         for from_to, forward in zip(config.from_to.items(), config.CONFIG.forwards):
             src, dest = from_to
+            binding = os.environ.get('TGCF_HISTORY_BINDING')
+            receipts = (HistoryReceipts(state_root(), os.environ['TGCF_ACCOUNT'], forward.connection_id,
+                                        json.loads(binding), fingerprint(CONFIG.login.dict()))
+                        if binding and len(dest) > 1 else None)
             last_id = forward.offset
             activity(forward.connection_id, state='running', detail='Copying history', flood_until=0)
             report(forward.connection_id, state='running', reason='', blocked_message=None, detail='Copying history')
@@ -110,6 +134,9 @@ async def forward_job() -> None:
                     tm = await apply_plugins(message)
                     if not tm:
                         continue
+                    # Route policy and history status own reference-only sends.
+                    tm.allow_story_reference = False
+                    tm.check_delivery = partial(ensure_history_route, forward.connection_id)
                     st.stored[event_uid] = {}
 
                     if message.is_reply:
@@ -118,20 +145,33 @@ async def forward_job() -> None:
                         )
                         r_event_uid = st.EventUid(r_event)
                     skipped_unavailable = False
+                    previous = receipts.for_message(message.id) if receipts else {}
                     for d in dest:
+                        if str(d) in previous:
+                            saved = previous[str(d)]
+                            st.stored[event_uid][d] = saved['id']
+                            if saved['reference']:
+                                skipped_unavailable = True
+                                report(forward.connection_id, last_skipped_message=message.id,
+                                       last_skip_reason=saved['reference'])
+                            continue
                         if message.is_reply and r_event_uid in st.stored:
                             tm.reply_to = st.stored.get(r_event_uid).get(d)
+                        reference = None
                         try:
                             fwded_msg = await send_message_flood_safe(d, tm, forward.connection_id)
                         except Exception as err:
                             reason = restriction(err)
-                            if not reason or not skip_allowed(forward.connection_id):
+                            link = source_link(message) if reason and skip_allowed(forward.connection_id) else None
+                            if not link:
                                 raise
                             skipped_unavailable = True
+                            reference = reason
                             # User opted in: copy a reference, never bypass content restrictions.
-                            text = '[Not copied: ' + reason.replace('_', ' ') + ']\n' + source_link(message)
+                            text = '[Not copied: ' + reason.replace('_', ' ') + ']\n' + link
                             while True:
                                 try:
+                                    ensure_history_route(forward.connection_id)
                                     fwded_msg = await client.send_message(d, text, parse_mode=None, link_preview=False)
                                     break
                                 except FloodWaitError as wait:
@@ -139,6 +179,8 @@ async def forward_job() -> None:
                             report(forward.connection_id, last_skipped_message=message.id, last_skip_reason=reason)
 
                         st.stored[event_uid].update({d: fwded_msg.id})
+                        if receipts:
+                            receipts.record(message.id, d, fwded_msg.id, reference)
                     tm.clear()
                     last_id = message.id
                     logging.info(f"forwarding message with id = {last_id}")
@@ -151,10 +193,12 @@ async def forward_job() -> None:
                             break
                     write_config(CONFIG, persist=False)
                     report(forward.connection_id, state='running', last_message_id=last_id, detail='Source link recorded; unavailable content was not copied' if skipped_unavailable else 'Message copied', **({'last_reference_at': time.time()} if skipped_unavailable else {'last_success_at': time.time()}))
-                    activity(forward.connection_id, state='running', last_message_id=last_id, last_event=time.time(), detail='Message copied', flood_until=0)
+                    activity(forward.connection_id, state='running', last_message_id=last_id, last_event=time.time(), detail='Source link recorded' if skipped_unavailable else 'Message copied', flood_until=0)
                     await asyncio.sleep(CONFIG.past.delay)
                     logging.info(f"slept for {CONFIG.past.delay} seconds")
 
+                except HistoryRouteStopped:
+                    return
                 except FloodWaitError as fwe:
                     logging.info(f"Sleeping for {fwe}")
                     await asyncio.sleep(delay=fwe.seconds)

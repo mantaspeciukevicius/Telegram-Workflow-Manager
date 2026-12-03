@@ -6,26 +6,64 @@ import logging
 import secrets
 import sqlite3
 import time
+from contextlib import suppress
+from enum import IntEnum
 from pathlib import Path
 
 from telethon import TelegramClient
 from telethon.errors import (
-    ChannelPrivateError, ChatForwardsRestrictedError, FloodWaitError,
+    ChannelPrivateError, ChatForwardsRestrictedError, ChatSendGifsForbiddenError,
+    ChatSendMediaForbiddenError, ChatSendPhotosForbiddenError, ChatSendVideosForbiddenError,
+    ChatSendVoicesForbiddenError, FloodPremiumWaitError, FloodWaitError, SlowModeWaitError,
     InviteHashEmptyError, InviteHashExpiredError, InviteHashInvalidError, MessageIdInvalidError,
     RandomIdDuplicateError, RPCError,
 )
 from telethon.sessions import StringSession
 from telethon.tl import functions, types
 
-from tgcf.invite_links import has_invoice_link, invite_keys, invite_url
+from tgcf.invite_links import has_invoice_link, invite_keys, invite_link_batch, invite_text_copy
 from tgcf.state_store import atomic_json, read_json
 from tgcf.web_ui.telegram_tools import account_login
 
 CONFIG_FILE = '.tgcf_invite_inbox.json'
 STATUS_FILE = '.tgcf_invite_inbox_status.json'
+PAUSE_FILE = '.tgcf_paused_users.json'
 POLL_SECONDS = 6 * 60 * 60
 CONFIG_REFRESH_SECONDS = 5
+RPC_TIMEOUT = 45
+REQUEST_GAP_SECONDS = 3
+PENDING_TTL = 12 * 60 * 60
+RATE_LIMITED = 'Waiting for Telegram rate limit'
 ACCOUNTS = ('user1', 'user2', 'user3')
+RATE_WAIT_ERRORS = (FloodWaitError, FloodPremiumWaitError, SlowModeWaitError)
+FORWARD_FALLBACK_ERRORS = (
+    ChatForwardsRestrictedError, ChatSendGifsForbiddenError, ChatSendMediaForbiddenError,
+    ChatSendPhotosForbiddenError, ChatSendVideosForbiddenError, ChatSendVoicesForbiddenError,
+)
+
+
+class DeliveryMode(IntEnum):
+    # Values 0 and 1 retain the meaning of the existing pending.partial field.
+    FORWARD = 0
+    LINKS = 1
+    TEXT_COPY = 2
+
+
+class PacedInviteClient(TelegramClient):
+    """Space RPCs across dialogs and history pages on the same client."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.next_request = 0
+        self.pacing_lock = asyncio.Lock()
+
+    async def __call__(self, request, ordered=False, flood_sleep_threshold=None):
+        async with self.pacing_lock:
+            delay = self.next_request - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            self.next_request = time.monotonic() + REQUEST_GAP_SECONDS
+        return await super().__call__(request, ordered=ordered, flood_sleep_threshold=flood_sleep_threshold)
 
 
 class InboxState:
@@ -46,12 +84,23 @@ class InboxState:
                 keys TEXT NOT NULL, partial INTEGER NOT NULL,
                 PRIMARY KEY (owner, peer, message_id)
             );
+            CREATE TABLE IF NOT EXISTS pending_started (
+                owner TEXT, peer INTEGER, message_id INTEGER, random_id INTEGER NOT NULL,
+                created_at REAL NOT NULL, PRIMARY KEY (owner, peer, message_id)
+            );
             CREATE TABLE IF NOT EXISTS meta (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 copied INTEGER NOT NULL
             );
             INSERT OR IGNORE INTO meta VALUES (1, 0);
         """)
+        with self.db:
+            self.db.execute('''
+                INSERT OR REPLACE INTO pending_started
+                SELECT p.owner, p.peer, p.message_id, p.random_id, ? FROM pending p
+                LEFT JOIN pending_started s USING (owner, peer, message_id)
+                WHERE s.random_id IS NULL OR s.random_id != p.random_id
+            ''', (time.time(),))
 
     def cursor(self, owner, peer):
         row = self.db.execute(
@@ -90,26 +139,41 @@ class InboxState:
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO paid_invites VALUES (?)", (key,))
 
-    def operation(self, owner, peer, message_id, keys, partial):
+    def operation(self, owner, peer, message_id, keys, mode):
         identity = (owner, peer, message_id)
-        for row in self.db.execute("SELECT owner, peer, message_id, random_id, keys, partial FROM pending").fetchall():
+        now = time.time()
+        reservations = self.db.execute(
+            'SELECT p.owner, p.peer, p.message_id, p.random_id, p.keys, p.partial, s.created_at '
+            'FROM pending p JOIN pending_started s USING (owner, peer, message_id)'
+        ).fetchall()
+        for row in reservations:
             pending_keys = set(json.loads(row[4]))
             if row[:3] == identity:
-                if pending_keys == keys and bool(row[5]) == partial:
-                    return row[3], pending_keys, partial
+                pending_mode = DeliveryMode(row[5])
+                # A server-side restriction can be known only from the first
+                # forward rejection. Retry the persisted text copy directly.
+                if pending_keys == keys and (pending_mode == mode or (
+                    pending_mode == DeliveryMode.TEXT_COPY and mode == DeliveryMode.FORWARD
+                )):
+                    return row[3], pending_mode
                 # The destination history was reconciled before the retry.
                 # Rebuild a request whose contents changed after filtering.
                 self.complete(*identity)
                 continue
             if keys & self.unseen(pending_keys):
-                return None
+                if now - row[6] < PENDING_TTL:
+                    return None
+                # The destination was checked before delivery. Let another copy
+                # take over if the original send has been unresolved for 12 hours.
+                self.complete(*row[:3])
         random_id = secrets.randbits(63) or 1
         with self.db:
             self.db.execute(
                 "INSERT INTO pending VALUES (?, ?, ?, ?, ?, ?)",
-                (*identity, random_id, json.dumps(sorted(keys)), partial),
+                (*identity, random_id, json.dumps(sorted(keys)), mode),
             )
-        return random_id, keys, partial
+            self.db.execute('INSERT OR REPLACE INTO pending_started VALUES (?, ?, ?, ?, ?)', (*identity, random_id, now))
+        return random_id, mode
 
     def complete(self, owner, peer, message_id, keys=(), *, sent=False):
         with self.db:
@@ -118,6 +182,10 @@ class InboxState:
                 self.db.execute("UPDATE meta SET copied=copied+1")
             self.db.execute(
                 "DELETE FROM pending WHERE owner=? AND peer=? AND message_id=?",
+                (owner, peer, message_id),
+            )
+            self.db.execute(
+                "DELETE FROM pending_started WHERE owner=? AND peer=? AND message_id=?",
                 (owner, peer, message_id),
             )
 
@@ -155,92 +223,156 @@ async def chat_requires_payment(client, key):
     if not key.startswith('chat:'):
         return False
     try:
-        preview = await client(functions.messages.CheckChatInviteRequest(key.removeprefix('chat:')))
+        preview = await asyncio.wait_for(
+            client(functions.messages.CheckChatInviteRequest(key.removeprefix('chat:'))), RPC_TIMEOUT
+        )
     except (ChannelPrivateError, InviteHashEmptyError, InviteHashExpiredError, InviteHashInvalidError):
-        # Telegram returned no link pricing. Preserve the existing archive behavior.
-        return False
+        return None
+    if not isinstance(preview, types.ChatInvite):
+        # Already-joined and peek results lack link-specific pricing.
+        return None
     return (getattr(preview, 'subscription_pricing', None) is not None
             or getattr(preview, 'subscription_form_id', None) is not None)
 
 
+async def checked_history(client, destination, **kwargs):
+    messages = aiter(client.iter_messages(destination, **kwargs))
+    while True:
+        try:
+            yield await asyncio.wait_for(anext(messages), RPC_TIMEOUT)
+        except StopAsyncIteration:
+            return
+
+
+async def new_source_messages(client, source, offset):
+    # A complete dialog message at the next ID is the entire unread range.
+    top = source.message
+    if isinstance(top, types.Message) and top.id == offset + 1:
+        yield top
+        return
+    async for message in checked_history(client, source.input_entity, min_id=offset, reverse=True, wait_time=1):
+        yield message
+
+
 class InviteInbox:
-    def __init__(self, state, destination, topic=None, active=lambda: True):
+    def __init__(self, state, destination, topic=None, active=lambda: True,
+                 account_active=lambda account: True):
         self.state = state
         self.destination = destination
         self.topic = topic
         self.active = active
+        self.account_active = account_active
         self.delivery_lock = asyncio.Lock()
+
+    def can_send(self, owner):
+        return self.active() and self.account_active(owner.split(':', 1)[0])
 
     async def index_destination(self, client, owner, destination):
         # IDs in basic groups can differ between accounts. Use a separate
         # destination history cursor for each account and share the invite keys.
         index_owner = f'destination:{owner}'
         offset = self.state.cursor(index_owner, self.destination) or 0
-        async for message in client.iter_messages(
-            destination, min_id=offset, reverse=True
+        async for message in checked_history(
+            client, destination, min_id=offset, reverse=True
         ):
             keys = invite_keys(message) if in_topic(message, self.topic) else ()
             self.state.index(index_owner, self.destination, keys, message.id)
 
     async def deliver(self, client, owner, source, destination, message, keys):
         async with self.delivery_lock:
-            if not self.active():
+            if not self.can_send(owner):
                 return False
             identity = owner, source.id, message.id
-            if (payment_post(message) or getattr(source.entity, 'noforwards', False)
-                    or getattr(message, 'noforwards', False)):
+            if payment_post(message) or not self.state.unseen(keys):
                 self.state.complete(*identity)
                 return True
             await self.index_destination(client, owner, destination)
-            if not self.active():
+            if not self.can_send(owner):
                 return False
             new = self.state.unseen(keys)
             for key in sorted(new):
-                if await chat_requires_payment(client, key):
+                paid = await chat_requires_payment(client, key)
+                if paid is True:
                     self.state.exclude_paid(key)
+                if paid is not False:
                     new.remove(key)
-            if not self.active():
+            if not self.can_send(owner):
                 return False
             if not new:
                 self.state.complete(*identity)
                 return True
-            # Telegram may strip URL buttons on a native forward.
-            partial = bool(keys - new or new - invite_keys(message, include_buttons=False))
-            op = self.state.operation(*identity, new, partial)
-            if op is None:
-                # The same invite has an unresolved send from another source.
-                return False
-            random_id, op_keys, partial = op
-            if partial:
-                request = functions.messages.SendMessageRequest(
-                    peer=destination,
-                    message='\n'.join(invite_url(key) for key in sorted(op_keys)),
-                    random_id=random_id, no_webpage=True,
-                    reply_to=types.InputReplyToMessage(self.topic) if self.topic else None,
-                )
+            if keys - new:
+                mode = DeliveryMode.LINKS
+            elif getattr(source.entity, 'noforwards', False) or getattr(message, 'noforwards', False):
+                mode = DeliveryMode.TEXT_COPY
+            elif new - invite_keys(message, include_buttons=False):
+                # Telegram may strip URL buttons on a native forward.
+                mode = DeliveryMode.LINKS
             else:
-                request = functions.messages.ForwardMessagesRequest(
-                    from_peer=source.input_entity, id=[message.id], to_peer=destination,
-                    random_id=[random_id], top_msg_id=self.topic,
-                )
-            try:
-                await client(request)
-            except RandomIdDuplicateError:
-                # Telegram already accepted a request with this operation ID.
-                pass
-            except (ChatForwardsRestrictedError, MessageIdInvalidError):
-                self.state.complete(*identity)
-                return True
-            self.state.complete(*identity, op_keys, sent=True)
-            return True
+                mode = DeliveryMode.FORWARD
+
+            reply_topic = self.topic if self.topic not in (None, 1) else None
+            while new and self.can_send(owner):
+                outgoing_keys = new
+                body = None
+                if mode == DeliveryMode.TEXT_COPY:
+                    body = invite_text_copy(message, new)
+                    if body is None:
+                        mode = DeliveryMode.LINKS
+                if mode == DeliveryMode.LINKS:
+                    body, outgoing_keys = invite_link_batch(new)
+                    if not outgoing_keys:
+                        self.state.complete(*identity)
+                        return True
+                op = self.state.operation(*identity, outgoing_keys, mode)
+                if op is None:
+                    # The same invite has an unresolved send from another source.
+                    return False
+                random_id, mode = op
+                if mode == DeliveryMode.FORWARD:
+                    request = functions.messages.ForwardMessagesRequest(
+                        from_peer=source.input_entity, id=[message.id], to_peer=destination,
+                        random_id=[random_id], top_msg_id=reply_topic,
+                    )
+                else:
+                    # The reservation may select a text copy after a server
+                    # rejected a forward on an earlier run.
+                    if body is None:
+                        body = invite_text_copy(message, outgoing_keys)
+                        if body is None:
+                            mode = DeliveryMode.LINKS
+                            continue
+                    request = functions.messages.SendMessageRequest(
+                        peer=destination, message=body, random_id=random_id, no_webpage=True,
+                        reply_to=types.InputReplyToMessage(reply_topic) if reply_topic else None,
+                    )
+                try:
+                    await asyncio.wait_for(client(request), RPC_TIMEOUT)
+                except RandomIdDuplicateError:
+                    # Telegram already accepted a request with this operation ID.
+                    pass
+                except FORWARD_FALLBACK_ERRORS:
+                    if mode != DeliveryMode.FORWARD:
+                        raise
+                    mode = DeliveryMode.TEXT_COPY
+                    continue
+                except MessageIdInvalidError:
+                    if mode != DeliveryMode.FORWARD:
+                        raise
+                    self.state.complete(*identity)
+                    return True
+                self.state.complete(*identity, outgoing_keys, sent=True)
+                new -= outgoing_keys
+                mode = DeliveryMode.LINKS
+            return not new
 
     async def poll(self, client, account, owner):
-        dialogs = await client.get_dialogs(ignore_migrated=True)
+        dialogs = await asyncio.wait_for(client.get_dialogs(ignore_migrated=True), RPC_TIMEOUT)
         sources = [d for d in dialogs if joined_chat(d)]
         dest = next((d for d in sources if d.id == self.destination), None)
         if dest is None:
             return 'Join the destination chat'
-        permissions = await client.get_permissions(dest.entity, 'me')
+        permissions = await asyncio.wait_for(client.get_permissions(dest.entity, 'me'), RPC_TIMEOUT)
         if getattr(dest.entity, 'broadcast', False):
             can_post = permissions.is_creator or (
                 permissions.is_admin and getattr(permissions, 'post_messages', False)
@@ -257,17 +389,20 @@ class InviteInbox:
         if self.topic is not None and not getattr(dest.entity, 'forum', False):
             return 'The configured destination is not a forum'
         if self.topic is not None:
-            result = await client(functions.messages.GetForumTopicsByIDRequest(
+            result = await asyncio.wait_for(client(functions.messages.GetForumTopicsByIDRequest(
                 peer=dest.input_entity, topics=[self.topic],
-            ))
+            )), RPC_TIMEOUT)
             if not any(isinstance(topic, types.ForumTopic) and not topic.closed
                        for topic in result.topics):
                 return 'The configured destination topic is unavailable'
-        async with self.delivery_lock:
-            await self.index_destination(client, owner, dest.input_entity)
+        indexed_to = self.state.cursor(f'destination:{owner}', self.destination)
+        if indexed_to is None or dest.message is None or dest.message.id > indexed_to:
+            async with self.delivery_lock:
+                await self.index_destination(client, owner, dest.input_entity)
+        incomplete = 0
         for source in sources:
-            if not self.active():
-                return 'Configuration changed'
+            if not self.can_send(owner):
+                break
             if source.id == self.destination and self.topic is None:
                 continue
             top = source.message.id if source.message else 0
@@ -279,54 +414,71 @@ class InviteInbox:
             if top <= offset:
                 continue
             try:
-                async for message in client.iter_messages(
-                    source.input_entity, min_id=offset, reverse=True, wait_time=1
-                ):
+                async for message in new_source_messages(client, source, offset):
                     # Process the whole backlog up to this scan's snapshot.
-                    if message.id > top or not self.active():
+                    if message.id > top or not self.can_send(owner):
                         break
                     keys = invite_keys(message)
                     if source.id == self.destination and in_topic(message, self.topic):
                         keys = set()
                     if keys and not await self.deliver(client, owner, source, dest.input_entity, message, keys):
+                        incomplete += 1
                         break
                     self.state.advance(owner, source.id, message.id)
-            except FloodWaitError:
+            except RATE_WAIT_ERRORS:
                 raise
-            except RPCError as error:
+            except (RPCError, asyncio.TimeoutError, OSError) as error:
                 # Keep the cursor at the first undelivered message and let other
                 # sources and accounts complete this polling round.
                 logging.info('%s could not process a source: %s', account, type(error).__name__)
+                incomplete += 1
+        if not self.active():
+            return 'Configuration changed'
+        if not self.account_active(account):
+            return 'Account paused'
+        if incomplete:
+            return f'Incomplete scan ({incomplete} sources will be retried)'
         return 'Watching joined groups and channels'
 
 
-async def _poll_account(inbox, account, master, accounts, retry_at):
+async def _poll_account(inbox, account, master, accounts, retry_at, cooldown_path):
+    if not inbox.account_active(account):
+        return 'Account paused'
     if retry_at.get(account, 0) > time.monotonic():
-        return 'Waiting for Telegram rate limit'
+        return RATE_LIMITED
     client = None
     try:
         login = account_login(master, accounts, account)
-        if not login.get('SESSION_STRING'):
+        if login.get('user_type', 1) == 0 or not login.get('SESSION_STRING'):
             return 'Telegram login required'
-        client = TelegramClient(
+        client = PacedInviteClient(
             StringSession(login['SESSION_STRING']), login['API_ID'], login['API_HASH'],
-            request_retries=1, connection_retries=1, flood_sleep_threshold=15, timeout=15,
-            receive_updates=False,
+            request_retries=1, connection_retries=1, flood_sleep_threshold=0, timeout=15,
+            receive_updates=False, raise_last_call_error=True,
         )
-        await client.connect()
-        me = await client.get_me()
+        await asyncio.wait_for(client.connect(), RPC_TIMEOUT)
+        me = await asyncio.wait_for(client.get_me(), RPC_TIMEOUT)
         if me is None:
             return 'Telegram login required'
         return await inbox.poll(client, account, f'{account}:{me.id}')
-    except FloodWaitError as error:
-        retry_at[account] = time.monotonic() + error.seconds
-        return 'Waiting for Telegram rate limit'
-    except (OSError, ValueError, RPCError) as error:
+    except RATE_WAIT_ERRORS as error:
+        now = time.monotonic()
+        retry_at[account] = now + max(1, error.seconds) + REQUEST_GAP_SECONDS
+        atomic_json(cooldown_path, {
+            key: time.time() + deadline - now for key, deadline in retry_at.items() if deadline > now
+        })
+        request = error.request
+        while isinstance(request, functions.InvokeWithoutUpdatesRequest):
+            request = request.query
+        logging.info('%s rate delayed %s for %s seconds', account, type(request).__name__, error.seconds)
+        return RATE_LIMITED
+    except (OSError, ValueError, RPCError, asyncio.TimeoutError) as error:
         # Never put invite tokens, message text or session strings in logs.
         return f'Telegram check failed ({type(error).__name__})'
     finally:
         if client is not None:
-            await client.disconnect()
+            with suppress(OSError, asyncio.TimeoutError):
+                await asyncio.wait_for(client.disconnect(), RPC_TIMEOUT)
 
 
 def read_status(root):
@@ -338,9 +490,24 @@ async def run(root):
     private.mkdir(mode=0o700, exist_ok=True)
     with (private / 'worker.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        retry_at = {}
+        cooldown_path = private / 'rate_limits.json'
+        now = time.time()
+        retry_at = {account: time.monotonic() + deadline - now
+                    for account, deadline in read_json(cooldown_path, {}).items()
+                    if account in ACCOUNTS and isinstance(deadline, (float, int)) and deadline > now}
+        next_runs = {}
+        statuses = {}
+        previous_config, previous_paused = None, {}
         while True:
             config = read_json(root / CONFIG_FILE, {})
+            paused = read_json(root / PAUSE_FILE, {})
+            if config != previous_config:
+                next_runs.clear()
+                statuses.clear()
+            for account in ACCOUNTS:
+                if bool(paused.get(account)) != bool(previous_paused.get(account)):
+                    next_runs.pop(account, None)
+            previous_config, previous_paused = config, paused
             destination = config.get('destination')
             topic = config.get('topic')
             if not config.get('enabled') or not destination:
@@ -361,24 +528,30 @@ async def run(root):
                 continue
             master = read_json(root / 'tgcf.config.json')
             accounts = read_json(root / 'tgcf.accounts.json')
-            next_check = time.monotonic() + POLL_SECONDS
+            started = time.monotonic()
+            due = [account for account in ACCOUNTS if next_runs.get(account, 0) <= started]
             state = InboxState(private / f'{destination}-{topic or 0}.sqlite')
             try:
                 inbox = InviteInbox(state, destination, topic,
-                                    active=lambda: read_json(root / CONFIG_FILE, {}) == config)
+                                    active=lambda: read_json(root / CONFIG_FILE, {}) == config,
+                                    account_active=lambda account: not read_json(root / PAUSE_FILE, {}).get(account))
                 results = await asyncio.gather(*(
-                    _poll_account(inbox, account, master, accounts, retry_at)
-                    for account in ACCOUNTS
+                    _poll_account(inbox, account, master, accounts, retry_at, cooldown_path)
+                    for account in due
                 ), return_exceptions=True)
-                statuses = {
-                    account: (f'Check failed ({type(result).__name__})'
-                              if isinstance(result, Exception) else result)
-                    for account, result in zip(ACCOUNTS, results)
-                }
+                for account, result in zip(due, results):
+                    statuses[account] = (f'Check failed ({type(result).__name__})'
+                                         if isinstance(result, Exception) else result)
+                    next_runs[account] = retry_at[account] if result == RATE_LIMITED else started + POLL_SECONDS
+                next_check = min(next_runs.values())
                 ready = sum(value.startswith('Watching ') for value in statuses.values())
+                intentionally_paused = sum(value == 'Account paused' for value in statuses.values())
+                worker_state = 'needs_attention'
+                if ready + intentionally_paused == len(ACCOUNTS):
+                    worker_state = 'watching' if ready else 'paused'
                 updated_at = time.time()
                 atomic_json(root / STATUS_FILE, {
-                    'state': 'watching' if ready == len(ACCOUNTS) else 'needs_attention',
+                    'state': worker_state,
                     'detail': f'{ready} of {len(ACCOUNTS)} accounts watching.',
                     'accounts': statuses, 'copied': state.copied, 'updated_at': updated_at,
                     'next_check_at': updated_at + max(0, next_check - time.monotonic()),
@@ -388,5 +561,6 @@ async def run(root):
             # Notice config changes promptly without increasing Telegram polling.
             while (remaining := next_check - time.monotonic()) > 0:
                 await asyncio.sleep(min(CONFIG_REFRESH_SECONDS, remaining))
-                if read_json(root / CONFIG_FILE, {}) != config:
+                if (read_json(root / CONFIG_FILE, {}) != config
+                        or read_json(root / PAUSE_FILE, {}) != paused):
                     break

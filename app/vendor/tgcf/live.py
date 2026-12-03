@@ -1,116 +1,124 @@
 """The module responsible for operating tgcf in live mode."""
 
+import asyncio
 import logging
-import os
 import sys
+import time
 from typing import Union
+from weakref import WeakValueDictionary
 
 from telethon import TelegramClient, events, functions, types
-from telethon.sessions import StringSession
 from telethon.tl.custom.message import Message
 
 from tgcf.activity import activity
 from tgcf.past import send_message_flood_safe
-import time
 from tgcf import config, const
 from tgcf import storage as st
 from tgcf.bot import get_events
 from tgcf.config import CONFIG, get_SESSION
 from tgcf.plugins import apply_plugins
-from tgcf.utils import clean_session_files, send_message
+from tgcf.utils import clean_session_files
+
+
+_event_locks = WeakValueDictionary()
+
+
+def _lock_for_event(event_uid):
+    lock = _event_locks.get(event_uid)
+    if lock is None:
+        lock = _event_locks[event_uid] = asyncio.Lock()
+    return lock
+
+
+def _remember(event_uid):
+    copies = st.stored.setdefault(event_uid, {})
+    while len(st.stored) > const.KEEP_LAST_MANY:
+        oldest = next((key for key in st.stored if key not in _event_locks), None)
+        if oldest is None:
+            break
+        del st.stored[oldest]
+    return copies
 
 
 async def new_message_handler(event: Union[Message, events.NewMessage]) -> None:
     """Process new incoming messages."""
     chat_id = event.chat_id
-
     if chat_id not in config.from_to:
         return
-    logging.info(f"New message received in {chat_id}")
+
+    logging.info("New message received in %s", chat_id)
     message = event.message
-
     event_uid = st.EventUid(event)
+    async with _lock_for_event(event_uid):
+        tm = await apply_plugins(message)
+        if not tm:
+            return
 
-    length = len(st.stored)
-    exceeding = length - const.KEEP_LAST_MANY
-
-    if exceeding > 0:
-        for key in st.stored:
-            del st.stored[key]
-            break
-
-    dest = config.from_to.get(chat_id)
-
-    tm = await apply_plugins(message)
-    if not tm:
-        return
-
-    if event.is_reply:
-        r_event = st.DummyEvent(chat_id, event.reply_to_msg_id)
-        r_event_uid = st.EventUid(r_event)
-
-    st.stored[event_uid] = {}
-    connection_id = next((f.connection_id for f in CONFIG.forwards if str(f.source) == str(chat_id)), None)
-    for d in dest:
-        if event.is_reply and r_event_uid in st.stored:
-            tm.reply_to = st.stored.get(r_event_uid).get(d)
-        fwded_msg = await send_message_flood_safe(d, tm, connection_id)
-        st.stored[event_uid].update({d: fwded_msg})
-    tm.clear()
-    if connection_id:
-        activity(connection_id, state='running', last_message_id=message.id, last_event=time.time(), detail='LIVE message copied', flood_until=0)
+        copies = _remember(event_uid)
+        reply_copies = {}
+        if event.is_reply:
+            reply_uid = st.EventUid(st.DummyEvent(chat_id, event.reply_to_msg_id))
+            reply_copies = st.stored.get(reply_uid, {})
+        connection_id = next((f.connection_id for f in CONFIG.forwards if str(f.source) == str(chat_id)), None)
+        try:
+            for dest in config.from_to.get(chat_id, ()):
+                if dest not in copies:
+                    tm.reply_to = reply_copies.get(dest)
+                    copies[dest] = await send_message_flood_safe(dest, tm, connection_id)
+        finally:
+            tm.clear()
+        if connection_id:
+            activity(connection_id, state='running', last_message_id=message.id, last_event=time.time(), detail='LIVE message copied', flood_until=0)
 
 
 async def edited_message_handler(event) -> None:
-    """Handle message edits."""
+    """Update existing copies or retain the first copy made on an edit."""
     message = event.message
-
     chat_id = event.chat_id
-
     if chat_id not in config.from_to:
         return
 
-    logging.info(f"Message edited in {chat_id}")
-
+    logging.info("Message edited in %s", chat_id)
     event_uid = st.EventUid(event)
+    async with _lock_for_event(event_uid):
+        tm = await apply_plugins(message)
+        if not tm:
+            return
 
-    tm = await apply_plugins(message)
+        copies = _remember(event_uid)
+        marker = config.CONFIG.live.delete_on_edit
+        try:
+            if config.CONFIG.live.delete_sync and marker and marker == message.text:
+                for dest in config.from_to.get(chat_id, ()):
+                    if dest in copies:
+                        await copies[dest].delete()
+                        del copies[dest]
+                return
 
-    if not tm:
-        return
-
-    fwded_msgs = st.stored.get(event_uid)
-
-    if fwded_msgs:
-        for _, msg in fwded_msgs.items():
-            if config.CONFIG.live.delete_on_edit == message.text:
-                await msg.delete()
-                await message.delete()
-            else:
-                await msg.edit(tm.text)
-        return
-
-    dest = config.from_to.get(chat_id)
-
-    for d in dest:
-        await send_message(d, tm)
-    tm.clear()
+            for dest in config.from_to.get(chat_id, ()):
+                if dest in copies:
+                    await copies[dest].edit(tm.text)
+                else:
+                    copies[dest] = await send_message_flood_safe(dest, tm)
+        finally:
+            tm.clear()
 
 
 async def deleted_message_handler(event):
-    """Handle message deletes."""
+    """Apply source deletion events only to destination copies."""
     chat_id = event.chat_id
-    if chat_id not in config.from_to:
+    if not config.CONFIG.live.delete_sync or chat_id not in config.from_to:
         return
 
-    logging.info(f"Message deleted in {chat_id}")
-
-    event_uid = st.EventUid(event)
-    fwded_msgs = st.stored.get(event_uid)
-    if fwded_msgs:
-        for _, msg in fwded_msgs.items():
-            await msg.delete()
-        return
+    logging.info("Message deleted in %s", chat_id)
+    for message_id in event.deleted_ids:
+        event_uid = st.EventUid(st.DummyEvent(chat_id, message_id))
+        async with _lock_for_event(event_uid):
+            copies = st.stored.get(event_uid, {})
+            for dest in config.from_to.get(chat_id, ()):
+                if dest in copies:
+                    await copies[dest].delete()
+                    del copies[dest]
 
 
 ALL_EVENTS = {
@@ -164,5 +172,5 @@ async def start_sync() -> None:
                 ],
             )
         )
-    config.from_to = await config.load_from_to(client, config.CONFIG.forwards)
+    config.from_to = await config.load_from_to(client, config.CONFIG.forwards, merge_sources=True)
     await client.run_until_disconnected()

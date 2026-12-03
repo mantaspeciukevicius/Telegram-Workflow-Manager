@@ -4,7 +4,8 @@ import json
 import os
 import time
 from pathlib import Path
-from tgcf.state_store import read_json, update_json
+from tgcf.backup_routes import peer_key
+from tgcf.state_store import locked, read_json, update_json
 
 
 def state_root():
@@ -14,6 +15,78 @@ def state_root():
 
 def signature(route, account):
     return hashlib.sha256(json.dumps([str(route.get('source')), list(map(str, route.get('dest', []))), account]).encode()).hexdigest()
+
+
+def history_binding(route):
+    """The fields that must stay fixed for a running history job."""
+    return [peer_key(route.get('source', '')), list(map(peer_key, route.get('dest', []))),
+            int(route.get('end') or 0), bool(route.get('use_this', True))]
+
+
+def history_route_current(root, account, key, binding, *, check_pauses=False):
+    root = Path(root)
+    with locked(root):
+        assignments = read_json(root / 'tgcf.accounts.json').get('assignments', {})
+        if assignments.get(key) != account:
+            return False
+        if check_pauses and (read_json(root / '.tgcf_paused_users.json', {}).get(account)
+                             or read_json(root / '.tgcf_paused.json', {}).get(key)):
+            return False
+        return any(route.get('connection_id') == key and history_binding(route) == binding
+                   for route in read_json(root / 'tgcf.config.json').get('forwards', []))
+
+
+HISTORY_RECEIPTS = '.tgcf_history_deliveries.json'
+
+
+class HistoryReceipts:
+    """Keep accepted destinations until the history checkpoint is committed."""
+
+    def __init__(self, root, account, key, binding, credential):
+        self.root, self.account, self.key, self.binding = Path(root), account, key, binding
+        self.credential = credential
+        self.path = self.root / HISTORY_RECEIPTS
+
+    def _matches(self, route):
+        return (route.get('owner'), route.get('binding'), route.get('credential')) == (
+            self.account, self.binding, self.credential,
+        )
+
+    def for_message(self, message_id):
+        route = read_json(self.path, {}).get(self.key, {})
+        if self._matches(route):
+            return route.get('messages', {}).get(str(message_id), {})
+        return {}
+
+    def record(self, message_id, destination, delivery_id, reference=None):
+        def remember(data):
+            route = data.setdefault(self.key, {})
+            if not self._matches(route):
+                route.clear()
+                route.update(owner=self.account, binding=self.binding, credential=self.credential, messages={})
+            route['messages'].setdefault(str(message_id), {})[str(destination)] = {
+                'id': delivery_id, 'reference': reference,
+            }
+        with locked(self.root):
+            if history_route_current(self.root, self.account, self.key, self.binding):
+                update_json(self.path, remember, {})
+
+
+def prune_history_receipts(root, key, *, through=None):
+    path = Path(root) / HISTORY_RECEIPTS
+    with locked(root):
+        route = read_json(path, {}).get(key)
+        if route is None:
+            return
+        def prune(data):
+            if through is not None:
+                route['messages'] = {mid: copies for mid, copies in route['messages'].items()
+                                     if int(mid) > through}
+                if route['messages']:
+                    data[key] = route
+                    return
+            data.pop(key, None)
+        update_json(path, prune, {})
 
 
 def health(root):
@@ -51,6 +124,11 @@ def restriction(error):
 
 
 def source_link(message):
+    from telethon.tl.types import PeerChannel
     from telethon.utils import resolve_id
-    ident, _ = resolve_id(message.chat_id)
-    return f'https://t.me/c/{ident}/{message.id}'
+    chat_id = message.chat_id
+    if isinstance(chat_id, int):
+        ident, peer_type = resolve_id(chat_id)
+        if peer_type is PeerChannel:
+            return f'https://t.me/c/{ident}/{message.id}'
+    return None

@@ -4,9 +4,7 @@ import threading
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.errors import SessionPasswordNeededError, PasswordHashInvalidError
-from tgcf.session_health import fingerprint, record_check
-from tgcf.state_store import locked, read_json, atomic_json, EditConflict
-from tgcf.web_ui.telegram_tools import account_login
+from tgcf.login_state import save_user_session
 
 
 class QRLoginJob:
@@ -104,21 +102,6 @@ def save_qr_session(root, account, job):
     result = job.snapshot()
     if result['status'] != 'ready' or not job.session:
         raise ValueError('Login is not complete')
-    with locked(root):
-        master = read_json(root / 'tgcf.config.json')
-        accounts = read_json(root / 'tgcf.accounts.json')
-        current = account_login(master, accounts, account)
-        if fingerprint(current) != fingerprint(job.login):
-            raise EditConflict('Account settings changed during login. Start again.')
-        expected = accounts.get(account, {}).get('user_id')
-        if expected and int(expected) != result['user_id']:
-            raise ValueError('Wrong Telegram account. Switch accounts on your phone and scan a new QR.')
-        if account == 'user1':
-            master['login']['SESSION_STRING'] = job.session
-            atomic_json(root / 'tgcf.config.json', master)
-        else:
-            accounts[account].update(session_string=job.session, user_id=result['user_id'], name=result['name'])
-            atomic_json(root / 'tgcf.accounts.json', accounts)
-        record_check(root, account, account_login(master, accounts, account), 'authorized')
+    save_user_session(root, account, job.login, dict(result, session=job.session))
     job.session = None
     job.update(status='saved')

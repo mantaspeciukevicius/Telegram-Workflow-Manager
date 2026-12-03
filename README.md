@@ -78,7 +78,7 @@ More interface views: [screenshot gallery](docs/SCREENSHOTS.md).
 
 Open **Backup Control → Invite inbox**, select **Enable invite inbox**, and enter a destination chat ID. Give each participating account permission to post there. The `tgcf-invites` Docker service checks all three account slots every six hours and saves each distinct private chat or shared-folder invite once. It checks existing destination messages for duplicates and tracks progress between runs. On first discovery, a source starts at its latest message so the inbox collects new posts.
 
-The worker skips Telegram-marked paid subscriptions, invoice posts and Telegram-protected messages. It forwards the original post when all its invites are eligible. For a mix of eligible and skipped links, or an invite found only in a button, it posts the eligible new links. The Docker service runs the schedule independently of the dashboard and Codex. [Setup and troubleshooting](docs/HOWTO.md#invite-inbox)
+The worker skips invoice posts and chat invites whose pricing Telegram cannot verify as free. It spaces requests at least three seconds apart for each account and saves Telegram wait deadlines across restarts. A paused account stays out of the scan. If Telegram blocks forwarding an invite post, the inbox copies its text or caption and includes any eligible invite links from hidden text or buttons. Posts with a mix of eligible and skipped invites contribute only their eligible new links. The Docker service runs the schedule independently of the dashboard and Codex. [Setup and troubleshooting](docs/HOWTO.md#invite-inbox)
 
 ## Operations and recovery
 
@@ -100,7 +100,7 @@ Backup Control → **History backup priorities · normal / dump** configures the
 
 Each account schedules its own two queues. Actual elapsed time determines fairness, independently of route counts. Within each queue, routes take turns. While both queues have runnable history work, the long-run share follows the configured percentage; individual turns can temporarily differ. Spare capacity is available to the other queue when a queue is empty or finished. Completed routes have a five-minute cooldown; timed-out routes resume from their saved offsets. Paused, disabled and reassigned routes are filtered before each turn. Run-once visits every selected route once; live forwarding is unchanged.
 
-Queue usage, interrupted-turn checkpoints and cursors persist in private sidecars. No offset resets or Telegram rate-limit bypasses are introduced.
+Queue usage, interrupted-turn checkpoints and cursors persist in private sidecars. Scheduler settings preserve saved route offsets.
 
 ### History forwarding recovery
 

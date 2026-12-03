@@ -62,9 +62,13 @@ def render_invite_inbox(st, root, accounts):
         elif not status:
             st.caption('Waiting for the invite worker to pick up the settings.')
         else:
-            state = str(status.get('state', 'unknown')).replace('_', ' ').capitalize()
+            next_check_at = status.get('next_check_at')
+            overdue = bool(next_check_at and time.time() > next_check_at + 600)
+            state = 'Report overdue' if overdue else str(status.get('state', 'unknown')).replace('_', ' ').capitalize()
             st.write('Invite worker · ' + state)
-            if status.get('detail'):
+            if overdue:
+                st.warning('The scheduled check has not reported yet. Check the invite worker logs.')
+            elif status.get('detail'):
                 st.caption(str(status['detail']))
             for account, account_state in status.get('accounts', {}).items():
                 st.caption(account_label(accounts, account) + ' · ' + str(account_state).replace('_', ' '))

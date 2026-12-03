@@ -42,7 +42,7 @@ class LiveSettings(BaseModel):
     # pylint: disable=too-few-public-methods
     sequential_updates: bool = False
     delete_sync: bool = False
-    delete_on_edit: Optional[str] = ".deleteMe"
+    delete_on_edit: Optional[str] = None
 
 
 class PastSettings(BaseModel):
@@ -179,13 +179,14 @@ async def get_id(client: TelegramClient, peer):
 
 
 async def load_from_to(
-    client: TelegramClient, forwards: List[Forward]
+    client: TelegramClient, forwards: List[Forward], *, merge_sources: bool = False
 ) -> Dict[int, List[int]]:
     """Convert a list of Forward objects to a mapping.
 
     Args:
         client: Instance of Telegram client (logged in)
         forwards: List of Forward objects
+        merge_sources: Combine destinations for LIVE routes that share a source.
 
     Returns:
         Dict: key = chat id of source
@@ -209,7 +210,10 @@ async def load_from_to(
         if type(source) != int and source.strip() == "":
             continue
         src = await _(forward.source)
-        from_to_dict[src] = [await _(dest) for dest in forward.dest]
+        destinations = [await _(dest) for dest in forward.dest]
+        if merge_sources:
+            destinations = list(dict.fromkeys(from_to_dict.get(src, []) + destinations))
+        from_to_dict[src] = destinations
     logging.info(f"From to dict is {from_to_dict}")
     return from_to_dict
 

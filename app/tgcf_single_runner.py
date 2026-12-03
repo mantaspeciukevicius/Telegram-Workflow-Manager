@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, "/opt/my-tgcf/vendor")
 from tgcf.state_store import locked, atomic_json, read_json
+from tgcf.route_health import history_binding, history_route_current, prune_history_receipts
 
 ROOT = Path("/opt/my-tgcf")
 MASTER = ROOT / "tgcf.config.json"
@@ -357,6 +358,8 @@ def apply_pending_offset_requests(accounts, account):
                 MASTER,
                 master,
             )
+            for name in applied:
+                prune_history_receipts(ROOT, name)
 
     return applied
 
@@ -381,7 +384,7 @@ def clear_applied_offset_request(name, expected_value):
         save_offset_requests(requests)
 
 
-def sync_offsets(config_path):
+def sync_offsets(config_path, binding):
     """
     Copy offsets written by TGCF in CHILD back into MASTER.
     """
@@ -400,6 +403,11 @@ def sync_offsets(config_path):
         return
 
     with master_lock():
+        child_forward = next(iter(child.get('forwards', [])), None)
+        if child_forward is None or not history_route_current(
+            ROOT, account, child_forward['connection_id'], binding,
+        ):
+            return
         schedule_path = ROOT / ('.tgcf_schedule_' + account + '.json')
         schedule_state = read_json(schedule_path, {})
         pending = schedule_state.get('pending')
@@ -441,7 +449,7 @@ def sync_offsets(config_path):
 
             new_offset = fwd.get("offset", 0)
 
-            if target.get("offset") != new_offset:
+            if target.get("offset", 0) < new_offset:
                 target["offset"] = new_offset
                 changed = True
 
@@ -450,6 +458,8 @@ def sync_offsets(config_path):
                 MASTER,
                 master,
             )
+            prune_history_receipts(ROOT, child_forward['connection_id'],
+                                   through=child_forward.get('offset', 0))
 
 
 def get_current_connection(
@@ -496,8 +506,6 @@ def get_current_connection(
                 [],
             )
         )
-        item["use_this"] = True
-
         return item
 
     return None
@@ -778,6 +786,7 @@ with open(
             current_master = load_json(
                 MASTER
             )
+            accounts = load_json(ACCOUNTS)
 
         forward = get_current_connection(
             name,
@@ -804,13 +813,14 @@ with open(
         child_config = dict(
             current_master
         )
+        binding = history_binding(forward)
 
         child_config["login"] = login
 
         # CRITICAL CHANGE:
         # TGCF receives exactly ONE connection at a time.
         child_config["forwards"] = [
-            forward
+            dict(forward, use_this=True)
         ]
 
         save_json(
@@ -872,6 +882,7 @@ with open(
         timed_out = False
         connection_paused_during_run = False
         user_paused_during_run = False
+        route_changed_during_run = False
 
         PROCESS = subprocess.Popen(
             [
@@ -880,6 +891,8 @@ with open(
                 "past",
             ],
             cwd=workdir,
+            env=dict(os.environ, TGCF_STATE_ROOT=str(ROOT), TGCF_ACCOUNT=account,
+                     TGCF_HISTORY_BINDING=json.dumps(binding)),
             stdout=logfile,
             stderr=subprocess.STDOUT,
         )
@@ -889,7 +902,7 @@ with open(
             and PROCESS.poll() is None
         ):
             sync_offsets(
-                config_path
+                config_path, binding
             )
 
 
@@ -917,7 +930,7 @@ with open(
 
                 # Save the newest CHILD offset before stopping.
                 sync_offsets(
-                    config_path
+                    config_path, binding
                 )
 
                 stop_process_for_rotation()
@@ -948,13 +961,18 @@ with open(
                 )
 
                 sync_offsets(
-                    config_path
+                    config_path, binding
                 )
 
                 stop_process_for_rotation()
 
                 break
 
+
+            if not history_route_current(ROOT, account, name, binding):
+                route_changed_during_run = True
+                stop_process_for_rotation()
+                break
 
             elapsed = (
                 time.monotonic()
@@ -976,7 +994,7 @@ with open(
 
                 # Sync immediately BEFORE asking TGCF to stop.
                 sync_offsets(
-                    config_path
+                    config_path, binding
                 )
 
                 stop_process_for_rotation()
@@ -991,8 +1009,9 @@ with open(
 
         # Always perform one last CHILD -> MASTER synchronization.
         sync_offsets(
-            config_path
+            config_path, binding
         )
+        route_changed_during_run |= not history_route_current(ROOT, account, name, binding)
 
         rc = PROCESS.returncode
 
@@ -1047,6 +1066,12 @@ with open(
                 message="Backup paused by user",
             )
 
+
+        elif route_changed_during_run:
+            update_runtime(
+                "route_changed", connection=name,
+                message="Route changed while backing up. Stopped the previous job.",
+            )
 
         elif timed_out:
 

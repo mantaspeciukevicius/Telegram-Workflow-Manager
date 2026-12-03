@@ -87,6 +87,21 @@ class SaveTests(unittest.TestCase):
             self.assertEqual(data['forwards'][0]['offset'], 42)
             self.assertIsNone(job.session)
 
+    def test_primary_qr_finishes_setup_without_a_previous_session_or_bot_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = self.setup_files(root)
+            master_path = root / 'tgcf.config.json'
+            master = read_json(master_path)
+            initial_login = {'API_ID': 1, 'API_HASH': 'synthetic', 'user_type': 0}
+            master['login'] = initial_login
+            atomic_json(master_path, master)
+            job.login = initial_login.copy()
+            save_qr_session(root, 'user1', job)
+            login = read_json(master_path)['login']
+            self.assertEqual(login['user_type'], 1)
+            self.assertEqual(login['SESSION_STRING'], 'new-session')
+
     def test_secondary_save_preserves_assignments(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

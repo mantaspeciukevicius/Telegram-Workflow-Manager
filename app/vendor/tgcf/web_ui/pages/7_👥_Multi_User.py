@@ -5,6 +5,7 @@ import streamlit as st
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.errors import SessionPasswordNeededError
+from tgcf.login_state import save_user_session
 from tgcf.web_ui.telegram_tools import account_login, session_status
 from tgcf.accounts import account_ids, account_label
 from tgcf.state_store import locked, read_json, atomic_json, merge_changes
@@ -226,8 +227,9 @@ for account in account_ids(accounts):
         continue
     before = copy.deepcopy(accounts.get(account, {}))
     draft = copy.deepcopy(before)
+    login = account_login(master, accounts, account)
     st.subheader(before.get('label', account))
-    session_status(ROOT, account, account_login(master, accounts, account))
+    session_status(ROOT, account, login)
     with st.form('account_' + account):
         draft['label'] = st.text_input('Label', value=before.get('label', account))
         draft['reuse_user1_api'] = st.checkbox('Reuse primary API credentials', value=before.get('reuse_user1_api', True))
@@ -244,15 +246,14 @@ for account in account_ids(accounts):
                 st.success('Saved')
             except ValueError:
                 st.error('Account changed elsewhere. Reload before saving.')
-    api_id = master['login']['API_ID'] if before.get('reuse_user1_api', True) else int(before.get('api_id') or 0)
-    api_hash = master['login']['API_HASH'] if before.get('reuse_user1_api', True) else before.get('api_hash', '')
+    api_id, api_hash = login['API_ID'], login['API_HASH']
     pending_key = 'login_pending_' + account
     if st.button('Send login code', key='send_' + account):
         try:
             if not api_id or not api_hash or not before.get('phone'):
                 raise ValueError('Save API credentials and a phone number first.')
             session, code_hash = asyncio.run(send_login_code(api_id, api_hash, before['phone']))
-            st.session_state[pending_key] = {'session': session, 'hash': code_hash, 'before': before, 'api_id': api_id, 'api_hash': api_hash, 'phone': before['phone']}
+            st.session_state[pending_key] = {'session': session, 'hash': code_hash, 'login': login, 'phone': before['phone']}
             st.success('Code sent')
         except Exception:
             st.error('Could not send login code. Check saved settings and Telegram connectivity.')
@@ -263,21 +264,27 @@ for account in account_ids(accounts):
             verify = st.form_submit_button('Complete login')
         if verify:
             try:
+                pending_login = pending['login']
+                pending_id, pending_hash = pending_login['API_ID'], pending_login['API_HASH']
                 if pending.get('needs_password'):
-                    result = asyncio.run(login_with_password(pending['api_id'], pending['api_hash'], pending['session'], value))
+                    result = asyncio.run(login_with_password(pending_id, pending_hash, pending['session'], value))
                 else:
-                    result = asyncio.run(login_with_code(pending['api_id'], pending['api_hash'], pending['phone'], pending['session'], pending['hash'], value))
+                    result = asyncio.run(login_with_code(pending_id, pending_hash, pending['phone'], pending['session'], pending['hash'], value))
+            except Exception:
+                st.error('Login failed. Check the code or password and retry.')
+            else:
                 if result.get('needs_password'):
                     pending.update(needs_password=True, session=result['temp_session'])
                     st.experimental_rerun()
                 else:
-                    login_draft = copy.deepcopy(pending['before'])
-                    login_draft.update(session_string=result['session'], name=result['name'], user_id=result['user_id'])
-                    save_account(account, pending['before'], login_draft)
                     del st.session_state[pending_key]
-                    st.success('Logged in')
-            except Exception:
-                st.error('Login failed or account settings changed. Retry or reload.')
+                    try:
+                        save_user_session(ROOT, account, pending_login, result, phone_at_start=pending['phone'])
+                        st.success('Logged in')
+                    except ValueError as exc:
+                        st.error(str(exc))
+                    except OSError:
+                        st.error('Could not save the session. Request a new code and try again.')
     confirm = st.checkbox('Confirm removing saved session', key='logout_confirm_' + account)
     if st.button('Remove session', key='logout_' + account, disabled=not confirm):
         draft = copy.deepcopy(before)

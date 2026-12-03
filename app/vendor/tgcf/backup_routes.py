@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from tgcf.accounts import account_ids, account_label
-from tgcf.state_store import locked, read_json, atomic_json, EditConflict
+from tgcf.state_store import locked, read_json, atomic_json, EditConflict, merge_changes
 
 DUMP_FILE = '.tgcf_dump_chat.json'
 
@@ -148,6 +148,60 @@ def _would_cycle(forwards, source, destination, aliases):
         if node not in seen:
             seen.add(node); pending.extend(graph.get(node, []))
     return False
+
+
+def save_connection(root, original, fields, joined_rows=()):
+    """Merge edits against the current route and validate its new edges."""
+    from tgcf.config import Forward
+
+    root = Path(root)
+    key = original['connection_id']
+    aliases = alias_map(joined_rows)
+    with locked(root):
+        path = root / 'tgcf.config.json'
+        master = read_json(path)
+        routes = master.get('forwards', [])
+        current = next((route for route in routes if route.get('connection_id') == key), None)
+        if current is None:
+            raise EditConflict('Connection was deleted elsewhere. Reload before saving.')
+        # Older files may omit fields that are now shown with their defaults.
+        before = {name: original[name] for name in fields}
+        live = Forward.parse_obj(current).dict()
+        edited = dict(live, **merge_changes(before, fields, {name: live[name] for name in fields}))
+        if not str(edited['source']).strip() or not edited['dest']:
+            raise ValueError('Supply a source and at least one destination.')
+
+        source = canonical(edited['source'], aliases)
+        source_changed = source != canonical(live['source'], aliases)
+        destinations = {canonical(dest, aliases) for dest in edited['dest']}
+        old_destinations = {canonical(dest, aliases) for dest in live['dest']}
+        if source_changed or destinations != old_destinations or (edited['use_this'] and not live['use_this']):
+            others = [route for route in routes if route.get('connection_id') != key]
+            if any(_would_cycle(others, source, dest, aliases) for dest in destinations):
+                raise ValueError('This connection would create a forwarding loop.')
+
+        if source_changed:
+            edited['offset'] = 0
+        if edited['end'] and edited['end'] < edited['offset']:
+            raise ValueError('End must be zero or at least the current offset.')
+        routes[routes.index(current)] = Forward.parse_obj(edited).dict()
+
+        offsets_path = root / '.tgcf_offset_requests.json'
+        offsets = read_json(offsets_path, {}) if source_changed else {}
+        if key in offsets:
+            # Drop a queued offset for the previous source before publishing the
+            # new route. Restore the request if writing the route fails.
+            previous = offsets.pop(key)
+            atomic_json(offsets_path, offsets)
+            try:
+                atomic_json(path, master)
+            except OSError:
+                offsets[key] = previous
+                atomic_json(offsets_path, offsets)
+                raise
+        else:
+            atomic_json(path, master)
+        return source_changed
 
 
 def assign_to_dump(root, account, selected_rows, expected_dump, all_rows=None, include_existing=False):

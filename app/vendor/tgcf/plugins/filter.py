@@ -1,4 +1,5 @@
 import logging
+import re
 from typing import Any, Dict, List
 
 from pydantic import BaseModel  # pylint: disable=no-name-in-module
@@ -36,15 +37,25 @@ class TgcfFilter(TgcfPlugin):
     def text_safe(self, tm: TgcfMessage) -> bool:
         flist = self.filters.text
 
-        text = tm.text
-        if not flist.case_sensitive:
-            text = text.lower()
+        text = tm.text or ''
         if not text and flist.whitelist == []:
             return True
 
+        if flist.regex:
+            flags = 0 if flist.case_sensitive else re.IGNORECASE
+
+            def contains(pattern):
+                return re.search(pattern, text, flags) is not None
+        else:
+            if not flist.case_sensitive:
+                text = text.lower()
+
+            def contains(pattern):
+                return match(pattern, text, regex=False)
+
         # first check if any blacklisted pattern is present
         for forbidden in flist.blacklist:
-            if match(forbidden, text, self.filters.text.regex):
+            if contains(forbidden):
                 return False  # when a forbidden pattern is found
 
         if not flist.whitelist:
@@ -52,7 +63,7 @@ class TgcfFilter(TgcfPlugin):
 
         # if whitelist is present
         for allowed in flist.whitelist:
-            if match(allowed, text, self.filters.text.regex):
+            if contains(allowed):
                 return True  # only when atleast one whitelisted pattern is found
 
     def users_safe(self, tm: TgcfMessage) -> bool:

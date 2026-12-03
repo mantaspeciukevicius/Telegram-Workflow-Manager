@@ -29,23 +29,23 @@ class RouteTests(unittest.TestCase):
 
 
 class ForwardTests(unittest.IsolatedAsyncioTestCase):
-    async def run_route(self, root, *, skip=False, joined=True, error=None):
+    async def run_route(self, root, *, skip=False, joined=True, error=None, source=-1000000010012):
         from tgcf import past
         from tgcf.config import Forward
-        route = Forward(connection_id='a', source=-10012, dest=[-10013], offset=41)
+        route = Forward(connection_id='a', source=source, dest=[-10013], offset=41)
         cfg = SimpleNamespace(login=SimpleNamespace(user_type=1, API_ID=1, API_HASH='synthetic'), forwards=[route], past=SimpleNamespace(delay=0))
-        message = SimpleNamespace(id=42, chat_id=-10012, message='text', media=object(), is_reply=False)
+        message = SimpleNamespace(id=42, chat_id=source, message='text', media=object(), is_reply=False)
         async def messages(*args, **kwargs):
             yield message
         client = AsyncMock()
         client.__aenter__.return_value = client
-        client.get_dialogs.return_value = [SimpleNamespace(id=-10012, entity=SimpleNamespace(left=False, username=None))] if joined else []
+        client.get_dialogs.return_value = [SimpleNamespace(id=source, entity=SimpleNamespace(left=False, username=None))] if joined else []
         client.iter_messages = messages
         client.send_message.return_value = SimpleNamespace(id=99)
         sender = AsyncMock(side_effect=error or PremiumAccountRequiredError(None))
         tm = SimpleNamespace(reply_to=None, clear=Mock())
         atomic_json(Path(root)/'.tgcf_route_policies.json', {'a': {'skip_unavailable': skip}})
-        with patch.dict(os.environ, TGCF_STATE_ROOT=root, TGCF_ACCOUNT='user1'), patch.object(past, 'CONFIG', cfg), patch.object(past.config, 'CONFIG', cfg), patch.object(past, 'TelegramClient', return_value=client), patch.object(past, 'get_SESSION', return_value='synthetic'), patch.object(past, 'clean_session_files'), patch.object(past.config, 'load_from_to', AsyncMock(return_value={-10012: [-10013]})), patch.object(past, 'apply_plugins', AsyncMock(return_value=tm)), patch.object(past, 'send_message_flood_safe', sender), patch.object(past, 'write_config'), patch.object(past, 'activity'), patch.object(past.st, 'stored', {}):
+        with patch.dict(os.environ, TGCF_STATE_ROOT=root, TGCF_ACCOUNT='user1'), patch.object(past, 'CONFIG', cfg), patch.object(past.config, 'CONFIG', cfg), patch.object(past, 'TelegramClient', return_value=client), patch.object(past, 'get_SESSION', return_value='synthetic'), patch.object(past, 'clean_session_files'), patch.object(past.config, 'load_from_to', AsyncMock(return_value={source: [-10013]})), patch.object(past, 'apply_plugins', AsyncMock(return_value=tm)), patch.object(past, 'send_message_flood_safe', sender), patch.object(past, 'write_config'), patch.object(past, 'activity'), patch.object(past.st, 'stored', {}):
             await past.forward_job()
         return route, sender, client
 
@@ -73,6 +73,13 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
             sender.assert_not_awaited()
             self.assertEqual(route.offset, 41)
             self.assertEqual(health(tmp)['a']['reason'], 'source_unavailable')
+
+    async def test_basic_group_restriction_does_not_save_unusable_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            route, _, client = await self.run_route(tmp, skip=True, source=-1234)
+            self.assertEqual(route.offset, 41)
+            self.assertEqual(health(tmp)['a']['state'], 'blocked')
+            client.send_message.assert_not_awaited()
 
     async def test_network_failure_is_not_skipped(self):
         with tempfile.TemporaryDirectory() as tmp:

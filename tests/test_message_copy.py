@@ -122,3 +122,13 @@ class MessageCopyTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(MediaEmptyError):
             await copier.send(-1, show_forwarded_from=True)
         client.send_message.assert_not_awaited()
+
+    async def test_history_can_handle_unavailable_story_with_route_policy(self):
+        from telethon.errors import MediaEmptyError
+        from telethon.tl.types import MessageMediaStory
+        copier, client, tm = self.make_copier(media=MessageMediaStory.__new__(MessageMediaStory))
+        tm.allow_story_reference = False
+        client.forward_messages.side_effect = MediaEmptyError(None)
+        with self.assertRaises(MediaEmptyError):
+            await copier.send(-1, show_forwarded_from=False)
+        client.send_message.assert_not_awaited()

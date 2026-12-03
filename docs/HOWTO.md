@@ -66,7 +66,7 @@ Check `docker compose ps` and `docker compose logs --tail 100 tgcf-user1`. Ensur
 
 ## Blocked routes and Telegram errors
 
-History routes whose source is no longer in the assigned account's joined chats are suspended automatically. Their configuration and saved offsets remain intact. To restore one, rejoin with the assigned account and select **Backup Control → Blocked routes · recovery and skip preferences → Retry route from saved progress**. This does not override an account or route pause. Source, destination or assignment changes invalidate the old suspension.
+History routes whose source is no longer in the assigned account's joined chats are suspended automatically. Their configuration and saved offsets remain intact. To restore one, rejoin with the assigned account and select **Backup Control → Blocked routes · recovery and skip preferences → Retry route from saved progress**. This does not override an account or route pause. Editing a route's source, destination, enablement, or account stops the previous job. Changing a source starts that route with a fresh offset. A Telegram request already in flight can still finish as the route changes.
 
 Protected content, Premium requirements, paid media and recognized invalid-media failures block the route at the affected message rather than retrying it every round. No protected content is unlocked or purchased.
 
@@ -109,7 +109,7 @@ docker compose ps tgcf-invites
 docker compose logs --tail 50 tgcf-invites
 ```
 
-If an account reports a login or posting problem, verify its saved session and destination permissions. Duplicates, Telegram-marked paid subscriptions, invoice posts and protected messages are skipped. Keep `app/.tgcf_invite_inbox/` with the private runtime backup to preserve destination-specific deduplication and source checkpoints.
+If an account reports a login or posting problem, verify its saved session and destination permissions. The inbox respects account pauses and spaces requests at least three seconds apart per account across chats and pages. Rate-limited accounts retry after Telegram's wait, which is saved across worker restarts. The inbox skips duplicates, invoices, and chat invites whose pricing Telegram cannot verify as free. When Telegram blocks forwarding, the invite inbox copies the text or caption and exposes eligible invite links from buttons and hidden text. Keep `app/.tgcf_invite_inbox/` with the private runtime backup to preserve destination-specific deduplication and source checkpoints.
 
 ## Persistence
 
@@ -123,4 +123,4 @@ Backup Control → **History backup priorities · normal / dump** configures the
 
 Each account schedules its own two queues. Actual elapsed time determines fairness, independently of route counts. Within each queue, routes take turns. While both queues have runnable history work, the long-run share follows the configured percentage; individual turns can temporarily differ. Spare capacity is available to the other queue when a queue is empty or finished. Completed routes have a five-minute cooldown; timed-out routes resume from their saved offsets. Paused, disabled and reassigned routes are filtered before each turn. Run-once visits every selected route once; live forwarding is unchanged.
 
-Queue usage, interrupted-turn checkpoints and cursors persist in private sidecars. No offset resets or Telegram rate-limit bypasses are introduced.
+Queue usage, interrupted-turn checkpoints and cursors persist in private sidecars. Scheduler settings preserve saved route offsets.

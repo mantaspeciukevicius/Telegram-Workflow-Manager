@@ -95,7 +95,7 @@ services:
     command: ["/runner/run-user.sh", "user3", "90"]
 
   tgcf-extra-users:
-    image: tgcf-tgcf-user1:latest
+    build: .
     container_name: tgcf-extra-users
     restart: unless-stopped
     security_opt:

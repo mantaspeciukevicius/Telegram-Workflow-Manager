@@ -8,8 +8,8 @@ from telethon.client import TelegramClient
 from telethon.hints import EntityLike
 from telethon.tl.custom.message import Message
 from telethon.tl.types import MessageMediaInvoice, MessageMediaStory
-from telethon.utils import resolve_id
 from telethon.errors import MediaCaptionTooLongError, MediaEmptyError
+from tgcf.route_health import source_link
 
 if TYPE_CHECKING:
     from tgcf.plugins import TgcfMessage
@@ -36,6 +36,11 @@ class MessageCopier:
         self.message = message
         self._captions: dict[str, CaptionDelivery] = {}
 
+    def _check_delivery(self):
+        check = getattr(self.message, 'check_delivery', None)
+        if check is not None:
+            check()
+
     @staticmethod
     def text_chunks(text: str, limit: int = 4096) -> list[str]:
         """Split plain text at Telegram's UTF-16 limit without splitting emoji."""
@@ -54,17 +59,21 @@ class MessageCopier:
 
     async def send(self, recipient: EntityLike, *, show_forwarded_from: bool) -> Message:
         tm = self.message
+        self._check_delivery()
         if show_forwarded_from or isinstance(tm.message.media, (MessageMediaInvoice, MessageMediaStory)):
             # Telegram invoices cannot be uploaded as ordinary files.
             try:
                 return await self.client.forward_messages(recipient, tm.message)
             except MediaEmptyError:
-                if not isinstance(tm.message.media, MessageMediaStory):
+                if (not isinstance(tm.message.media, MessageMediaStory)
+                        or not getattr(tm, 'allow_story_reference', True)):
                     raise
-                channel_id, _ = resolve_id(tm.message.chat_id)
-                source = f'https://t.me/c/{channel_id}/{tm.message.id}'
+                source = source_link(tm.message)
+                if source is None:
+                    raise
                 text = (tm.message.raw_text or '') + '\n[Shared story unavailable for forwarding]\n' + source
                 logging.warning('Story unavailable; preserving source link for message %s', tm.message.id)
+                self._check_delivery()
                 return await self.client.send_message(
                     recipient, text.strip(), parse_mode=None, link_preview=False, reply_to=tm.reply_to
                 )
@@ -86,11 +95,13 @@ class MessageCopier:
     async def _send_caption(self, recipient: EntityLike, state: CaptionDelivery) -> Message:
         tm = self.message
         if state.media is None:
+            self._check_delivery()
             state.media = await self.client.send_file(
                 recipient, tm.new_file or tm.message.media,
                 caption='', parse_mode=None, reply_to=tm.reply_to
             )
         while state.sent < len(state.chunks):
+            self._check_delivery()
             await self.client.send_message(
                 recipient, state.chunks[state.sent], parse_mode=None,
                 link_preview=False, reply_to=state.media.id

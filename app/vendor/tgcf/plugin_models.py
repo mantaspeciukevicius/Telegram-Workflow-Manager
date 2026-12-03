@@ -1,3 +1,4 @@
+import re
 from enum import Enum
 from typing import Any, Dict, List
 
@@ -30,6 +31,15 @@ class FilesFilterList(BaseModel):
 class TextFilter(FilterList):
     case_sensitive: bool = False
     regex: bool = False
+
+    def validate_patterns(self):
+        if self.regex:
+            for name in ('blacklist', 'whitelist'):
+                for line, pattern in enumerate(getattr(self, name), start=1):
+                    try:
+                        re.compile(pattern)
+                    except re.error as error:
+                        raise ValueError(f'Invalid text {name} regex on line {line}: {error.msg}') from error
 
 
 class Style(str, Enum):

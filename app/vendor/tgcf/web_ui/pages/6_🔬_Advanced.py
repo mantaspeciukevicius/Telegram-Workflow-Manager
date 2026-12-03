@@ -39,11 +39,11 @@ if check_password(st):
             )
 
             CONFIG.live.delete_on_edit = st.text_input(
-                "Delete a message when source edited to",
-                value=CONFIG.live.delete_on_edit,
+                "Delete a backup copy when the source is edited to this text",
+                value=CONFIG.live.delete_on_edit or "",
             )
             st.write(
-                "When you edit the message in source to something particular, the message will be deleted in both source and destinations."
+                "This only removes the destination copies and requires deleted-message sync in Backup Control."
             )
             if st.checkbox("Customize Bot Messages"):
                 st.info(

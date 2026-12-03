@@ -3,9 +3,12 @@
 import re
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from telethon.tl.types import MessageEntityUrl
+
 
 _HOSTS = {"t.me", "telegram.me", "telegram.dog"}
 _TOKEN = re.compile(r"[A-Za-z0-9_-]+")
+_TEXT_LIMIT_UTF16_BYTES = 4096 * 2
 _URL = re.compile(
     r"(?<![\w./:@?=&%#\\-])"
     r"(?:https?://|tg://|(?:www\.)?(?:t\.me|telegram\.(?:me|dog))/)"
@@ -63,10 +66,35 @@ def _key(url):
     return ("folder:" if is_folder else "chat:") + token
 
 
+def _message_text(message):
+    return getattr(message, "raw_text", None) or getattr(message, "message", "") or ""
+
+
+def _text_urls(text):
+    return (match.group().rstrip(".!:?") for match in _URL.finditer(text))
+
+
 def _message_urls(message, *, include_buttons=True):
-    text = getattr(message, "raw_text", None) or getattr(message, "message", "") or ""
-    urls = [match.group().rstrip(".!:?") for match in _URL.finditer(text)]
-    urls.extend(getattr(entity, "url", None) for entity in getattr(message, "entities", None) or ())
+    text = _message_text(message)
+    entities = getattr(message, "entities", None) or ()
+    spans = sorted((entity.offset, entity.length) for entity in entities if isinstance(entity, MessageEntityUrl))
+    urls = []
+    if spans:
+        # Telegram entity offsets count UTF-16 code units. Use the exact URL
+        # spans and scan only the surrounding text for unmarked URLs.
+        encoded = text.encode("utf-16-le")
+        end = 0
+        for offset, length in spans:
+            start, stop = 2 * offset, 2 * (offset + length)
+            if not end <= start < stop <= len(encoded):
+                continue
+            urls.extend(_text_urls(encoded[end:start].decode("utf-16-le", errors="ignore")))
+            urls.append(encoded[start:stop].decode("utf-16-le", errors="ignore"))
+            end = stop
+        urls.extend(_text_urls(encoded[end:].decode("utf-16-le", errors="ignore")))
+    else:
+        urls.extend(_text_urls(text))
+    urls.extend(getattr(entity, "url", None) for entity in entities)
     if include_buttons:
         markup = getattr(message, "reply_markup", None)
         for row in getattr(markup, "rows", None) or ():
@@ -110,3 +138,31 @@ def invite_url(key):
     if kind == "folder":
         return "https://t.me/addlist/" + token
     return ("https://t.me/joinchat/" if token.isdecimal() else "https://t.me/+") + token
+
+
+def invite_text_copy(message, keys):
+    """Keep the caption and make links from hidden entities and buttons visible."""
+    text = _message_text(message)
+    visible = {key for url in _text_urls(text) if (key := _key(url))}
+    extra = "\n".join(invite_url(key) for key in sorted(keys - visible))
+    body = "\n\n".join(part for part in (text, extra) if part)
+    if len(body.encode("utf-16-le")) <= _TEXT_LIMIT_UTF16_BYTES:
+        return body
+    return None
+
+
+def invite_link_batch(keys):
+    """Pack as many whole invite URLs as fit in one Telegram message."""
+    urls, included = [], set()
+    size = 0
+    for key in sorted(keys):
+        url = invite_url(key)
+        if 2 * len(url) > _TEXT_LIMIT_UTF16_BYTES:
+            continue
+        added = 2 * (len(url) + bool(urls))  # Canonical URLs are ASCII.
+        if size + added > _TEXT_LIMIT_UTF16_BYTES:
+            break
+        urls.append(url)
+        included.add(key)
+        size += added
+    return "\n".join(urls), included

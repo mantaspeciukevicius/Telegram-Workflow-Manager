@@ -41,6 +41,17 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
     async def test_bot_is_not_falsely_claimed_verified(self):
         self.assertEqual(await check_session({'BOT_TOKEN': 'synthetic'}), 'unchecked')
 
+    async def test_explicit_mode_rejects_the_inactive_saved_secret(self):
+        with patch('tgcf.session_health.TelegramClient') as factory:
+            bot = dict(LOGIN, user_type=0, BOT_TOKEN='synthetic-token')
+            user = dict(bot, user_type=1, SESSION_STRING='')
+            self.assertEqual(await check_session(bot), 'unchecked')
+            self.assertEqual(await check_session(user), 'not_logged_in')
+            factory.assert_not_called()
+            with tempfile.TemporaryDirectory() as root:
+                self.assertEqual(session_label(root, 'user1', bot), 'Bot token saved · not verified')
+                self.assertEqual(session_label(root, 'user1', user), 'Login required')
+
     async def test_labels_invalidate_when_credentials_change(self):
         with tempfile.TemporaryDirectory() as root:
             self.assertEqual(session_label(root, 'user1', LOGIN), 'Session saved · not verified')
