@@ -28,12 +28,15 @@ from tgcf.web_ui.telegram_tools import account_login
 CONFIG_FILE = '.tgcf_invite_inbox.json'
 STATUS_FILE = '.tgcf_invite_inbox_status.json'
 PAUSE_FILE = '.tgcf_paused_users.json'
+PAUSE_STATE_FILE = '.tgcf_invite_inbox_pause.json'
+PAUSE_SECONDS = 48 * 60 * 60
 POLL_SECONDS = 6 * 60 * 60
 CONFIG_REFRESH_SECONDS = 5
 RPC_TIMEOUT = 45
 REQUEST_GAP_SECONDS = 3
 PENDING_TTL = 12 * 60 * 60
 RATE_LIMITED = 'Waiting for Telegram rate limit'
+SCAN_INTERRUPTED = 'Check interrupted'
 ACCOUNTS = ('user1', 'user2', 'user3')
 RATE_WAIT_ERRORS = (FloodWaitError, FloodPremiumWaitError, SlowModeWaitError)
 FORWARD_FALLBACK_ERRORS = (
@@ -49,11 +52,16 @@ class DeliveryMode(IntEnum):
     TEXT_COPY = 2
 
 
+class InviteScanInterrupted(Exception):
+    """The scan can no longer make Telegram requests."""
+
+
 class PacedInviteClient(TelegramClient):
     """Space RPCs across dialogs and history pages on the same client."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, active=lambda: True, **kwargs):
         super().__init__(*args, **kwargs)
+        self.active = active
         self.next_request = 0
         self.pacing_lock = asyncio.Lock()
 
@@ -62,6 +70,8 @@ class PacedInviteClient(TelegramClient):
             delay = self.next_request - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
+            if not self.active():
+                raise InviteScanInterrupted
             self.next_request = time.monotonic() + REQUEST_GAP_SECONDS
         return await super().__call__(request, ordered=ordered, flood_sleep_threshold=flood_sleep_threshold)
 
@@ -433,7 +443,7 @@ class InviteInbox:
                 logging.info('%s could not process a source: %s', account, type(error).__name__)
                 incomplete += 1
         if not self.active():
-            return 'Configuration changed'
+            return SCAN_INTERRUPTED
         if not self.account_active(account):
             return 'Account paused'
         if incomplete:
@@ -442,6 +452,8 @@ class InviteInbox:
 
 
 async def _poll_account(inbox, account, master, accounts, retry_at, cooldown_path):
+    if not inbox.active():
+        return SCAN_INTERRUPTED
     if not inbox.account_active(account):
         return 'Account paused'
     if retry_at.get(account, 0) > time.monotonic():
@@ -455,12 +467,15 @@ async def _poll_account(inbox, account, master, accounts, retry_at, cooldown_pat
             StringSession(login['SESSION_STRING']), login['API_ID'], login['API_HASH'],
             request_retries=1, connection_retries=1, flood_sleep_threshold=0, timeout=15,
             receive_updates=False, raise_last_call_error=True,
+            active=lambda: inbox.active() and inbox.account_active(account),
         )
         await asyncio.wait_for(client.connect(), RPC_TIMEOUT)
         me = await asyncio.wait_for(client.get_me(), RPC_TIMEOUT)
         if me is None:
             return 'Telegram login required'
         return await inbox.poll(client, account, f'{account}:{me.id}')
+    except InviteScanInterrupted:
+        return SCAN_INTERRUPTED if inbox.account_active(account) else 'Account paused'
     except RATE_WAIT_ERRORS as error:
         now = time.monotonic()
         retry_at[account] = now + max(1, error.seconds) + REQUEST_GAP_SECONDS
@@ -485,6 +500,15 @@ def read_status(root):
     return read_json(Path(root) / STATUS_FILE, {})
 
 
+def read_invite_pause_until(root, now=None):
+    """Return the persisted deadline only while the timed pause is active."""
+    current_time = time.time() if now is None else now
+    deadline = read_json(Path(root) / PAUSE_STATE_FILE, {}).get('paused_until')
+    if type(deadline) in (int, float) and current_time < deadline < float('inf'):
+        return deadline
+    return None
+
+
 async def run(root):
     private = root / '.tgcf_invite_inbox'
     private.mkdir(mode=0o700, exist_ok=True)
@@ -498,7 +522,23 @@ async def run(root):
         next_runs = {}
         statuses = {}
         previous_config, previous_paused = None, {}
+        reported_pause = None
         while True:
+            now = time.time()
+            pause_until = read_invite_pause_until(root, now)
+            if pause_until is not None:
+                if pause_until != reported_pause:
+                    next_runs.clear()
+                    statuses.clear()
+                    atomic_json(root / STATUS_FILE, {
+                        'state': 'paused', 'detail': 'Invite scans resume automatically.',
+                        'accounts': {}, 'copied': read_status(root).get('copied', 0),
+                        'paused_until': pause_until, 'next_check_at': pause_until, 'updated_at': now,
+                    })
+                    reported_pause = pause_until
+                await asyncio.sleep(min(CONFIG_REFRESH_SECONDS, pause_until - now))
+                continue
+            reported_pause = None
             config = read_json(root / CONFIG_FILE, {})
             paused = read_json(root / PAUSE_FILE, {})
             if config != previous_config:
@@ -532,17 +572,27 @@ async def run(root):
             due = [account for account in ACCOUNTS if next_runs.get(account, 0) <= started]
             state = InboxState(private / f'{destination}-{topic or 0}.sqlite')
             try:
-                inbox = InviteInbox(state, destination, topic,
-                                    active=lambda: read_json(root / CONFIG_FILE, {}) == config,
-                                    account_active=lambda account: not read_json(root / PAUSE_FILE, {}).get(account))
+                inbox = InviteInbox(
+                    state, destination, topic,
+                    active=lambda: (read_invite_pause_until(root) is None
+                                    and read_json(root / CONFIG_FILE, {}) == config),
+                    account_active=lambda account: not read_json(root / PAUSE_FILE, {}).get(account),
+                )
                 results = await asyncio.gather(*(
                     _poll_account(inbox, account, master, accounts, retry_at, cooldown_path)
                     for account in due
                 ), return_exceptions=True)
+                if read_invite_pause_until(root) is not None:
+                    continue
                 for account, result in zip(due, results):
                     statuses[account] = (f'Check failed ({type(result).__name__})'
                                          if isinstance(result, Exception) else result)
-                    next_runs[account] = retry_at[account] if result == RATE_LIMITED else started + POLL_SECONDS
+                    if result == RATE_LIMITED:
+                        next_runs[account] = retry_at[account]
+                    elif result == SCAN_INTERRUPTED:
+                        next_runs[account] = time.monotonic() + CONFIG_REFRESH_SECONDS
+                    else:
+                        next_runs[account] = started + POLL_SECONDS
                 next_check = min(next_runs.values())
                 ready = sum(value.startswith('Watching ') for value in statuses.values())
                 intentionally_paused = sum(value == 'Account paused' for value in statuses.values())
@@ -561,6 +611,7 @@ async def run(root):
             # Notice config changes promptly without increasing Telegram polling.
             while (remaining := next_check - time.monotonic()) > 0:
                 await asyncio.sleep(min(CONFIG_REFRESH_SECONDS, remaining))
-                if (read_json(root / CONFIG_FILE, {}) != config
+                if (read_invite_pause_until(root) is not None
+                        or read_json(root / CONFIG_FILE, {}) != config
                         or read_json(root / PAUSE_FILE, {}) != paused):
                     break

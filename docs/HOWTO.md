@@ -101,6 +101,8 @@ FloodWait is a Telegram-imposed delay; wait for the cooldown. Oversized captions
 2. In **Backup Control → Invite inbox**, enter the ID and an optional forum topic ID. Select **Enable invite inbox** and save.
 3. Check each account’s status and the **Next scheduled check**. The first pass indexes existing destination messages and records the latest post in each source. Subsequent passes collect new invites from joined groups and channels about every six hours.
 
+Use **Pause for 48 hours** in the same panel to pause invite scans for every account. The pause survives Docker restarts and ends at the time shown in the dashboard. Use **Resume now** to end it early. The worker keeps its scan checkpoints and respects any Telegram cooldown still in effect when it resumes.
+
 The standard Compose setup includes the service. When upgrading an existing deployment, start or check it from the Compose directory.
 
 ```sh

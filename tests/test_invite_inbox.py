@@ -62,6 +62,77 @@ def telegram_message(message_id, text):
 
 
 class InviteInboxTests(unittest.IsolatedAsyncioTestCase):
+    def test_only_a_finite_future_pause_deadline_is_active(self):
+        now = 100
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertIsNone(invite_inbox.read_invite_pause_until(root, now))
+            for value in (True, '200', 100, 99, float('inf'), float('nan'), None):
+                with self.subTest(value=value):
+                    atomic_json(root / invite_inbox.PAUSE_STATE_FILE, {'paused_until': value})
+                    self.assertIsNone(invite_inbox.read_invite_pause_until(root, now))
+            atomic_json(root / invite_inbox.PAUSE_STATE_FILE, {'paused_until': 200.5})
+            self.assertEqual(invite_inbox.read_invite_pause_until(root, now), 200.5)
+
+    async def test_saved_pause_blocks_scans_until_expiry_or_manual_resume(self):
+        class EndOfTest(Exception):
+            pass
+
+        start = 100
+        deadline = start + 48 * 60 * 60
+        for resume_early in (False, True):
+            with self.subTest(resume_early=resume_early), TemporaryDirectory() as directory:
+                root = Path(directory)
+                private = root / '.tgcf_invite_inbox'
+                private.mkdir()
+                cooldown = deadline + 60
+                atomic_json(root / invite_inbox.CONFIG_FILE, {'enabled': True, 'destination': -100})
+                atomic_json(private / 'rate_limits.json', {'user1': cooldown})
+                atomic_json(root / invite_inbox.PAUSE_STATE_FILE, {'paused_until': deadline})
+                state = InboxState(private / '-100-0.sqlite')
+                try:
+                    state.advance('user1:example', -101, 42)
+                finally:
+                    state.db.close()
+                clock = [start]
+                polls = []
+
+                async def poll(inbox, account, master, accounts, retry_at, cooldown_path):
+                    self.assertEqual(inbox.state.cursor('user1:example', -101), 42)
+                    self.assertEqual(retry_at['user1'], cooldown)
+                    polls.append((account, clock[0]))
+                    return 'Watching joined groups and channels'
+
+                async def advance(seconds):
+                    if polls:
+                        raise EndOfTest
+                    self.assertEqual(clock[0], start)
+                    status = invite_inbox.read_status(root)
+                    self.assertEqual(status['state'], 'paused')
+                    self.assertEqual(status['paused_until'], deadline)
+                    self.assertEqual(status['next_check_at'], deadline)
+                    atomic_json(root / 'tgcf.config.json', {})
+                    atomic_json(root / 'tgcf.accounts.json', {})
+                    if resume_early:
+                        atomic_json(root / invite_inbox.PAUSE_STATE_FILE, {})
+                        clock[0] += seconds
+                    else:
+                        clock[0] = deadline
+
+                with patch.object(invite_inbox, '_poll_account', poll), patch.object(
+                    invite_inbox, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0])
+                ), patch.object(invite_inbox.asyncio, 'sleep', advance):
+                    with self.assertRaises(EndOfTest):
+                        await invite_inbox.run(root)
+
+                self.assertEqual(polls, [(account, clock[0]) for account in invite_inbox.ACCOUNTS])
+                if resume_early:
+                    self.assertGreater(clock[0], start)
+                    self.assertLess(clock[0], deadline)
+                else:
+                    self.assertEqual(clock[0], deadline)
+                self.assertEqual(invite_inbox.read_status(root)['state'], 'watching')
+
     async def test_rate_limit_retries_only_the_account_that_hit_it(self):
         class EndOfTest(Exception):
             pass
@@ -112,6 +183,34 @@ class InviteInboxTests(unittest.IsolatedAsyncioTestCase):
         ), patch.object(invite_inbox.TelegramClient, '__call__', request):
             await asyncio.gather(client('first chat'), client('second chat'), client('third chat'))
         self.assertEqual(calls, [('first chat', 10), ('second chat', 13), ('third chat', 16)])
+
+    async def test_pause_started_during_pacing_blocks_the_queued_request(self):
+        from telethon.sessions import StringSession
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            clock = [10]
+            calls = []
+            client = invite_inbox.PacedInviteClient(
+                StringSession(), 1, 'example',
+                active=lambda: invite_inbox.read_invite_pause_until(root, clock[0]) is None,
+            )
+
+            async def advance(seconds):
+                atomic_json(root / invite_inbox.PAUSE_STATE_FILE, {'paused_until': clock[0] + 60})
+                clock[0] += seconds
+
+            async def request(client, request, **kwargs):
+                calls.append(request)
+
+            with patch.object(invite_inbox, 'time', SimpleNamespace(monotonic=lambda: clock[0])), patch.object(
+                invite_inbox.asyncio, 'sleep', advance
+            ), patch.object(invite_inbox.TelegramClient, '__call__', request):
+                await client('before pause')
+                with self.assertRaises(invite_inbox.InviteScanInterrupted):
+                    await client('queued request')
+
+            self.assertEqual(calls, ['before pause'])
 
     async def test_single_new_message_uses_dialog_snapshot(self):
         top = types.Message(id=41, peer_id=types.PeerChannel(5),
