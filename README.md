@@ -80,6 +80,8 @@ Open **Backup Control → Invite inbox**, select **Enable invite inbox**, and en
 
 Select **Pause for 48 hours** to give all three accounts a break from invite scanning. The dashboard shows the resume time. The inbox resumes from saved progress automatically, or you can select **Resume now** to end the pause early.
 
+If Telegram upgrades the inbox from a basic group to a supergroup, the worker verifies the replacement with Telegram, switches the destination ID, and retains saved scan progress and deduplication.
+
 The worker skips invoice posts and chat invites whose pricing Telegram cannot verify as free. It spaces requests at least three seconds apart for each account and saves Telegram wait deadlines across restarts. A paused account stays out of the scan. If Telegram blocks forwarding an invite post, the inbox copies its text or caption and includes any eligible invite links from hidden text or buttons. Posts with a mix of eligible and skipped invites contribute only their eligible new links. The Docker service runs the schedule independently of the dashboard and Codex. [Setup and troubleshooting](docs/HOWTO.md#invite-inbox)
 
 ## Operations and recovery

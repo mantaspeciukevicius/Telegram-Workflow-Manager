@@ -7,12 +7,13 @@ import secrets
 import sqlite3
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
 
-from telethon import TelegramClient
+from telethon import TelegramClient, utils
 from telethon.errors import (
-    ChannelPrivateError, ChatForwardsRestrictedError, ChatSendGifsForbiddenError,
+    ChannelPrivateError, ChatForwardsRestrictedError, ChatIdInvalidError, ChatSendGifsForbiddenError,
     ChatSendMediaForbiddenError, ChatSendPhotosForbiddenError, ChatSendVideosForbiddenError,
     ChatSendVoicesForbiddenError, FloodPremiumWaitError, FloodWaitError, SlowModeWaitError,
     InviteHashEmptyError, InviteHashExpiredError, InviteHashInvalidError, MessageIdInvalidError,
@@ -22,10 +23,10 @@ from telethon.sessions import StringSession
 from telethon.tl import functions, types
 
 from tgcf.invite_links import has_invoice_link, invite_keys, invite_link_batch, invite_text_copy
+from tgcf.invite_migration import CONFIG_FILE, STATE_DIRECTORY, migrate_invite_destination
 from tgcf.state_store import atomic_json, read_json
 from tgcf.web_ui.telegram_tools import account_login
 
-CONFIG_FILE = '.tgcf_invite_inbox.json'
 STATUS_FILE = '.tgcf_invite_inbox_status.json'
 PAUSE_FILE = '.tgcf_paused_users.json'
 PAUSE_STATE_FILE = '.tgcf_invite_inbox_pause.json'
@@ -54,6 +55,11 @@ class DeliveryMode(IntEnum):
 
 class InviteScanInterrupted(Exception):
     """The scan can no longer make Telegram requests."""
+
+
+@dataclass(frozen=True)
+class DestinationMigration:
+    destination: int
 
 
 class PacedInviteClient(TelegramClient):
@@ -220,6 +226,24 @@ def joined_chat(dialog):
             and not isinstance(dialog.entity, (types.ChatForbidden, types.ChannelForbidden)))
 
 
+async def _migrated_destination(client, destination, sources):
+    old_id, peer_type = utils.resolve_id(destination)
+    if peer_type is not types.PeerChat:
+        return None
+    try:
+        result = await asyncio.wait_for(client(functions.messages.GetChatsRequest([old_id])), RPC_TIMEOUT)
+    except ChatIdInvalidError:
+        return None
+    old_group = next((chat for chat in result.chats if isinstance(chat, types.Chat) and chat.id == old_id), None)
+    migrated_to = getattr(old_group, 'migrated_to', None)
+    if not getattr(migrated_to, 'channel_id', None):
+        return None
+    replacement = utils.get_peer_id(types.PeerChannel(migrated_to.channel_id))
+    if any(d.id == replacement and isinstance(d.entity, types.Channel) and d.entity.megagroup for d in sources):
+        return replacement
+    return None
+
+
 def payment_post(message):
     if isinstance(getattr(message, 'media', None), types.MessageMediaInvoice):
         return True
@@ -381,6 +405,9 @@ class InviteInbox:
         sources = [d for d in dialogs if joined_chat(d)]
         dest = next((d for d in sources if d.id == self.destination), None)
         if dest is None:
+            replacement = await _migrated_destination(client, self.destination, sources)
+            if replacement is not None:
+                return DestinationMigration(replacement)
             return 'Join the destination chat'
         permissions = await asyncio.wait_for(client.get_permissions(dest.entity, 'me'), RPC_TIMEOUT)
         if getattr(dest.entity, 'broadcast', False):
@@ -510,7 +537,7 @@ def read_invite_pause_until(root, now=None):
 
 
 async def run(root):
-    private = root / '.tgcf_invite_inbox'
+    private = root / STATE_DIRECTORY
     private.mkdir(mode=0o700, exist_ok=True)
     with (private / 'worker.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -582,32 +609,49 @@ async def run(root):
                     _poll_account(inbox, account, master, accounts, retry_at, cooldown_path)
                     for account in due
                 ), return_exceptions=True)
-                if read_invite_pause_until(root) is not None:
-                    continue
-                for account, result in zip(due, results):
-                    statuses[account] = (f'Check failed ({type(result).__name__})'
-                                         if isinstance(result, Exception) else result)
-                    if result == RATE_LIMITED:
-                        next_runs[account] = retry_at[account]
-                    elif result == SCAN_INTERRUPTED:
-                        next_runs[account] = time.monotonic() + CONFIG_REFRESH_SECONDS
-                    else:
-                        next_runs[account] = started + POLL_SECONDS
-                next_check = min(next_runs.values())
-                ready = sum(value.startswith('Watching ') for value in statuses.values())
-                intentionally_paused = sum(value == 'Account paused' for value in statuses.values())
-                worker_state = 'needs_attention'
-                if ready + intentionally_paused == len(ACCOUNTS):
-                    worker_state = 'watching' if ready else 'paused'
-                updated_at = time.time()
-                atomic_json(root / STATUS_FILE, {
-                    'state': worker_state,
-                    'detail': f'{ready} of {len(ACCOUNTS)} accounts watching.',
-                    'accounts': statuses, 'copied': state.copied, 'updated_at': updated_at,
-                    'next_check_at': updated_at + max(0, next_check - time.monotonic()),
-                })
+                copied = state.copied
             finally:
                 state.db.close()
+            if read_invite_pause_until(root) is not None:
+                continue
+            migrations = {result.destination for result in results if isinstance(result, DestinationMigration)}
+            migration_issue = ''
+            if len(migrations) == 1:
+                try:
+                    migrated = migrate_invite_destination(root, config, migrations.pop())
+                except (OSError, sqlite3.Error, ValueError) as error:
+                    logging.warning('Could not migrate invite destination (%s)', type(error).__name__)
+                    migration_issue = 'Could not move invite inbox progress to the upgraded group. Check the worker logs.'
+                else:
+                    if migrated:
+                        logging.info('Invite inbox destination upgraded to a supergroup')
+                    continue
+            elif migrations:
+                migration_issue = 'Accounts reported different upgraded groups. Check the invite inbox destination.'
+            for account, result in zip(due, results):
+                if isinstance(result, DestinationMigration):
+                    result = 'Destination migration needs attention'
+                statuses[account] = (f'Check failed ({type(result).__name__})'
+                                     if isinstance(result, Exception) else result)
+                if result == RATE_LIMITED:
+                    next_runs[account] = retry_at[account]
+                elif result == SCAN_INTERRUPTED:
+                    next_runs[account] = time.monotonic() + CONFIG_REFRESH_SECONDS
+                else:
+                    next_runs[account] = started + POLL_SECONDS
+            next_check = min(next_runs.values())
+            ready = sum(value.startswith('Watching ') for value in statuses.values())
+            intentionally_paused = sum(value == 'Account paused' for value in statuses.values())
+            worker_state = 'needs_attention'
+            if ready + intentionally_paused == len(ACCOUNTS):
+                worker_state = 'watching' if ready else 'paused'
+            updated_at = time.time()
+            atomic_json(root / STATUS_FILE, {
+                'state': worker_state,
+                'detail': migration_issue or f'{ready} of {len(ACCOUNTS)} accounts watching.',
+                'accounts': statuses, 'copied': copied, 'updated_at': updated_at,
+                'next_check_at': updated_at + max(0, next_check - time.monotonic()),
+            })
             # Notice config changes promptly without increasing Telegram polling.
             while (remaining := next_check - time.monotonic()) > 0:
                 await asyncio.sleep(min(CONFIG_REFRESH_SECONDS, remaining))

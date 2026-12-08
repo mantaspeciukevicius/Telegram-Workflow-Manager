@@ -103,6 +103,8 @@ FloodWait is a Telegram-imposed delay; wait for the cooldown. Oversized captions
 
 Use **Pause for 48 hours** in the same panel to pause invite scans for every account. The pause survives Docker restarts and ends at the time shown in the dashboard. Use **Resume now** to end it early. The worker keeps its scan checkpoints and respects any Telegram cooldown still in effect when it resumes.
 
+When Telegram upgrades the destination from a basic group to a supergroup, the worker checks the old group's migration record and follows it once a scanning account can see the new group. The dashboard then shows the new destination ID. Saved source checkpoints, invite deduplication, and copy counts carry over. The worker indexes the new group's history separately. If the dashboard reports a migration problem, check that the scanning accounts are members and can post, then review the worker logs.
+
 The standard Compose setup includes the service. When upgrading an existing deployment, start or check it from the Compose directory.
 
 ```sh

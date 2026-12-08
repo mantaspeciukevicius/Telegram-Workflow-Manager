@@ -15,7 +15,8 @@ from telethon.tl import functions, types
 from tgcf import invite_inbox
 from tgcf.invite_inbox import InboxState, InviteInbox, PENDING_TTL
 from tgcf.invite_links import invite_keys
-from tgcf.state_store import atomic_json
+from tgcf.invite_migration import migrate_invite_destination
+from tgcf.state_store import atomic_json, read_json
 
 
 class FakeClient:
@@ -59,6 +60,76 @@ def invite_preview(pricing=None):
 
 def telegram_message(message_id, text):
     return SimpleNamespace(id=message_id, raw_text=text)
+
+
+class InviteMigrationTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.private = self.root / '.tgcf_invite_inbox'
+        self.private.mkdir()
+        self.old = -456
+        self.replacement = -1000000000789
+        self.config = {'enabled': True, 'destination': self.old, 'label': 'Invites', 'topic': None}
+        self.config_path = self.root / invite_inbox.CONFIG_FILE
+        atomic_json(self.config_path, self.config)
+
+    def state(self, peer):
+        state = InboxState(self.private / f'{peer}-0.sqlite')
+        self.addCleanup(state.db.close)
+        return state
+
+    def test_move_preserves_scan_state_but_reindexes_destination_history(self):
+        old = self.state(self.old)
+        owner = 'user1:7'
+        destination_owner = f'destination:{owner}'
+        source = -123
+        old.advance(owner, source, 42)
+        old.index(destination_owner, self.old, {'chat:AlreadyIndexed'}, 900)
+        old.complete(owner, source, 42, {'chat:AlreadyCopied'}, sent=True)
+        old.exclude_paid('chat:AlreadyExcluded')
+        pending = old.operation(owner, source, 43, {'chat:Pending'}, invite_inbox.DeliveryMode.FORWARD)
+
+        self.assertTrue(migrate_invite_destination(self.root, self.config, self.replacement))
+        self.assertEqual(read_json(self.config_path), {**self.config, 'destination': self.replacement})
+        self.assertEqual(old.cursor(destination_owner, self.old), 900)
+
+        migrated = self.state(self.replacement)
+        self.assertEqual(migrated.cursor(owner, source), 42)
+        self.assertIsNone(migrated.cursor(destination_owner, self.old))
+        self.assertIsNone(migrated.cursor(destination_owner, self.replacement))
+        self.assertEqual(migrated.copied, 1)
+        self.assertEqual(migrated.unseen({'chat:AlreadyIndexed', 'chat:AlreadyCopied', 'chat:AlreadyExcluded'}), set())
+        self.assertEqual(migrated.operation(owner, source, 43, {'chat:Pending'}, invite_inbox.DeliveryMode.FORWARD), pending)
+
+    def test_move_leaves_changed_settings_and_unrelated_destination_state_alone(self):
+        changed = {**self.config, 'label': 'Edited elsewhere'}
+        atomic_json(self.config_path, changed)
+        self.assertFalse(migrate_invite_destination(self.root, self.config, self.replacement))
+        self.assertEqual(read_json(self.config_path), changed)
+        self.assertFalse((self.private / f'{self.replacement}-0.sqlite').exists())
+
+        self.state(self.old)
+        unrelated = self.state(self.replacement)
+        unrelated.index('destination:user1:7', self.replacement, {'chat:Unrelated'}, 99)
+        with self.assertRaises(ValueError):
+            migrate_invite_destination(self.root, changed, self.replacement)
+        self.assertEqual(read_json(self.config_path), changed)
+        self.assertEqual(unrelated.cursor('destination:user1:7', self.replacement), 99)
+        self.assertEqual(unrelated.unseen({'chat:Unrelated'}), set())
+
+    def test_move_recovers_if_state_was_copied_before_config_save_failed(self):
+        old = self.state(self.old)
+        old.advance('user1:7', -123, 42)
+        with patch('tgcf.invite_migration.atomic_json', side_effect=OSError('offline')):
+            with self.assertRaises(OSError):
+                migrate_invite_destination(self.root, self.config, self.replacement)
+        self.assertEqual(read_json(self.config_path), self.config)
+
+        self.assertTrue(migrate_invite_destination(self.root, self.config, self.replacement))
+        self.assertEqual(read_json(self.config_path)['destination'], self.replacement)
+        self.assertEqual(self.state(self.replacement).cursor('user1:7', -123), 42)
 
 
 class InviteInboxTests(unittest.IsolatedAsyncioTestCase):
@@ -305,6 +376,75 @@ class InviteInboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(requests[0], functions.messages.ForwardMessagesRequest)
         self.assertEqual(first_client.history_reads + second_client.history_reads, 1)
         self.assertEqual(self.state.copied, 1)
+
+    async def test_poll_only_redirects_to_the_joined_supergroup_named_by_telegram(self):
+        old = types.Chat(
+            id=456, title='Invites', photo=types.ChatPhotoEmpty(), participants_count=3,
+            date=None, version=1, migrated_to=types.InputChannel(789, 1),
+        )
+        replacement = SimpleNamespace(
+            id=-1000000000789, is_channel=True, is_group=True,
+            entity=types.Channel(id=789, title='Invites', photo=types.ChatPhotoEmpty(),
+                                 date=None, megagroup=True),
+        )
+
+        class MigrationClient(FakeClient):
+            async def get_dialogs(self, *, ignore_migrated):
+                return [replacement]
+
+            async def __call__(self, request):
+                self.requests.append(request)
+                return types.messages.Chats([old])
+
+        client = MigrationClient()
+        result = await self.inbox.poll(client, 'user1', 'user1:7')
+        self.assertEqual(result, invite_inbox.DestinationMigration(replacement.id))
+
+        old.migrated_to = types.InputChannel(790, 1)
+        result = await self.inbox.poll(client, 'user1', 'user1:7')
+        self.assertEqual(result, 'Join the destination chat')
+
+        old.migrated_to = types.InputChannel(789, 1)
+        replacement.entity.left = True
+        result = await self.inbox.poll(client, 'user1', 'user1:7')
+        self.assertEqual(result, 'Join the destination chat')
+
+        self.assertEqual(len(client.requests), 3)
+        for request in client.requests:
+            self.assertIsInstance(request, functions.messages.GetChatsRequest)
+            self.assertEqual(request.id, [456])
+
+    async def test_worker_reopens_saved_progress_at_the_upgraded_destination(self):
+        class EndOfTest(Exception):
+            pass
+
+        replacement = -1000000000789
+        polled = []
+
+        async def poll(inbox, account, master, accounts, retry_at, cooldown_path):
+            polled.append(inbox.destination)
+            if inbox.destination == -456:
+                inbox.state.advance('user1:7', -123, 42)
+                return invite_inbox.DestinationMigration(replacement)
+            self.assertEqual(inbox.state.cursor('user1:7', -123), 42)
+            return 'Watching joined groups and channels'
+
+        async def stop(seconds):
+            raise EndOfTest
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {'enabled': True, 'destination': -456}
+            atomic_json(root / invite_inbox.CONFIG_FILE, config)
+            atomic_json(root / 'tgcf.config.json', {})
+            atomic_json(root / 'tgcf.accounts.json', {})
+            with patch.object(invite_inbox, '_poll_account', poll), patch.object(invite_inbox.asyncio, 'sleep', stop):
+                with self.assertRaises(EndOfTest):
+                    await invite_inbox.run(root)
+            self.assertEqual(read_json(root / invite_inbox.CONFIG_FILE), {**config, 'destination': replacement})
+            self.assertEqual(invite_inbox.read_status(root)['state'], 'watching')
+
+        self.assertEqual(polled, [-456] * len(invite_inbox.ACCOUNTS) + [replacement] * len(invite_inbox.ACCOUNTS))
 
     async def test_poll_scans_more_than_fifty_messages_through_the_dialog_snapshot(self):
         source = self.source
