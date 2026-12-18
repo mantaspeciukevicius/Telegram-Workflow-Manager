@@ -34,7 +34,8 @@ PAUSE_SECONDS = 48 * 60 * 60
 POLL_SECONDS = 6 * 60 * 60
 CONFIG_REFRESH_SECONDS = 5
 RPC_TIMEOUT = 45
-REQUEST_GAP_SECONDS = 3
+REQUEST_GAP_SECONDS = 10
+ACCOUNT_START_GAP_SECONDS = 2 * 60
 PENDING_TTL = 12 * 60 * 60
 RATE_LIMITED = 'Waiting for Telegram rate limit'
 SCAN_INTERRUPTED = 'Check interrupted'
@@ -596,7 +597,9 @@ async def run(root):
             master = read_json(root / 'tgcf.config.json')
             accounts = read_json(root / 'tgcf.accounts.json')
             started = time.monotonic()
-            due = [account for account in ACCOUNTS if next_runs.get(account, 0) <= started]
+            for index, account in enumerate(ACCOUNTS):
+                next_runs.setdefault(account, started + index * ACCOUNT_START_GAP_SECONDS)
+            due = [account for account in ACCOUNTS if next_runs[account] <= started]
             state = InboxState(private / f'{destination}-{topic or 0}.sqlite')
             try:
                 inbox = InviteInbox(
@@ -643,6 +646,8 @@ async def run(root):
             ready = sum(value.startswith('Watching ') for value in statuses.values())
             intentionally_paused = sum(value == 'Account paused' for value in statuses.values())
             worker_state = 'needs_attention'
+            if len(statuses) < len(ACCOUNTS) and ready + intentionally_paused == len(statuses):
+                worker_state = 'starting'
             if ready + intentionally_paused == len(ACCOUNTS):
                 worker_state = 'watching' if ready else 'paused'
             updated_at = time.time()

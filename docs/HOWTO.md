@@ -113,7 +113,7 @@ docker compose ps tgcf-invites
 docker compose logs --tail 50 tgcf-invites
 ```
 
-If an account reports a login or posting problem, verify its saved session and destination permissions. The inbox respects account pauses and spaces requests at least three seconds apart per account across chats and pages. Rate-limited accounts retry after Telegram's wait, which is saved across worker restarts. The inbox skips duplicates, invoices, and chat invites whose pricing Telegram cannot verify as free. When Telegram blocks forwarding, the invite inbox copies the text or caption and exposes eligible invite links from buttons and hidden text. Keep `app/.tgcf_invite_inbox/` with the private runtime backup to preserve destination-specific deduplication and source checkpoints.
+If an account reports a login or posting problem, verify its saved session and destination permissions. The inbox respects account pauses and spaces requests at least ten seconds apart per account across chats and pages. Account checks start two minutes apart when the schedule is initialized. Rate-limited accounts retry after Telegram's wait, which is saved across worker restarts. The inbox skips duplicates, invoices, and chat invites whose pricing Telegram cannot verify as free. When Telegram blocks forwarding, the invite inbox copies the text or caption and exposes eligible invite links from buttons and hidden text. Keep `app/.tgcf_invite_inbox/` with the private runtime backup to preserve destination-specific deduplication and source checkpoints.
 
 ## Persistence
 

@@ -196,13 +196,13 @@ class InviteInboxTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(EndOfTest):
                         await invite_inbox.run(root)
 
-                self.assertEqual(polls, [(account, clock[0]) for account in invite_inbox.ACCOUNTS])
+                self.assertEqual(polls, [('user1', clock[0])])
                 if resume_early:
                     self.assertGreater(clock[0], start)
                     self.assertLess(clock[0], deadline)
                 else:
                     self.assertEqual(clock[0], deadline)
-                self.assertEqual(invite_inbox.read_status(root)['state'], 'watching')
+                self.assertEqual(invite_inbox.read_status(root)['state'], 'starting')
 
     async def test_rate_limit_retries_only_the_account_that_hit_it(self):
         class EndOfTest(Exception):
@@ -234,7 +234,7 @@ class InviteInboxTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(EndOfTest):
                     await invite_inbox.run(root)
             self.assertEqual(invite_inbox.read_status(root)['state'], 'watching')
-        self.assertEqual(seen, [('user1', 1), ('user2', 1), ('user3', 1), ('user1', 13)])
+        self.assertEqual(seen, [('user1', 1), ('user1', 13), ('user2', 121), ('user3', 241)])
 
     async def test_pacing_spaces_consecutive_rpc_requests(self):
         from telethon.sessions import StringSession
@@ -253,7 +253,7 @@ class InviteInboxTests(unittest.IsolatedAsyncioTestCase):
             invite_inbox.asyncio, 'sleep', advance
         ), patch.object(invite_inbox.TelegramClient, '__call__', request):
             await asyncio.gather(client('first chat'), client('second chat'), client('third chat'))
-        self.assertEqual(calls, [('first chat', 10), ('second chat', 13), ('third chat', 16)])
+        self.assertEqual(calls, [('first chat', 10), ('second chat', 20), ('third chat', 30)])
 
     async def test_pause_started_during_pacing_blocks_the_queued_request(self):
         from telethon.sessions import StringSession
@@ -438,7 +438,7 @@ class InviteInboxTests(unittest.IsolatedAsyncioTestCase):
             atomic_json(root / invite_inbox.CONFIG_FILE, config)
             atomic_json(root / 'tgcf.config.json', {})
             atomic_json(root / 'tgcf.accounts.json', {})
-            with patch.object(invite_inbox, '_poll_account', poll), patch.object(invite_inbox.asyncio, 'sleep', stop):
+            with patch.object(invite_inbox, '_poll_account', poll), patch.object(invite_inbox.asyncio, 'sleep', stop), patch.object(invite_inbox, 'ACCOUNT_START_GAP_SECONDS', 0):
                 with self.assertRaises(EndOfTest):
                     await invite_inbox.run(root)
             self.assertEqual(read_json(root / invite_inbox.CONFIG_FILE), {**config, 'destination': replacement})
